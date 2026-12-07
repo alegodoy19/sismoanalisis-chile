@@ -20,6 +20,7 @@ const state = {
     stationState: new Map(),
     picks: [],
     events: [],
+    activeEventId: null,
     traces: new Map(),
     cycles: 0,
     lastReceived: null,
@@ -581,6 +582,7 @@ function renderMap(forceFit = false) {
     marker.on("click", () => {
       state.monitor.focusStation = id;
       renderMonitorTraces();
+      showStationInspector(id);
     });
     marker.addTo(state.stationLayer);
     bounds.push([lat, lon]);
@@ -635,7 +637,7 @@ function renderMap(forceFit = false) {
       color: "#fff0df", weight: 2,
       fillColor: index === 0 ? "#ef795f" : "#c76c57",
       fillOpacity: 0.95,
-    }).bindPopup(`<strong>Evento preliminar</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>Profundidad: ${Number(sol.depthKm).toFixed(1)} km<br>${event.stationCount || 0} estaciones · RMS ${Number(sol.rmsSeconds).toFixed(2)} s`)
+    }).bindPopup(`<strong>Evento preliminar</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>Profundidad: ${Number(sol.depthKm).toFixed(1)} km<br>${event.stationCount || 0} estaciones · RMS ${Number(sol.rmsSeconds).toFixed(2)} s<br>${escapeHtml(magnitudeSummary(event.magnitude))}`)
       .addTo(state.solutionLayer);
     bounds.push([lat, lon]);
   });
@@ -684,7 +686,7 @@ function exportSolution() {
   if (!state.solution) return toast("Todavía no hay una solución para exportar.");
   const payload = {
     application: "SismoAnálisis Chile",
-    applicationVersion: "0.7.0",
+    applicationVersion: "0.9.0",
     generatedAtUTC: new Date().toISOString(),
     source: "CSN FDSN Web Services",
     timeWindowUTC: { start: $("startTime").value, end: $("endTime").value },
@@ -693,7 +695,7 @@ function exportSolution() {
     confirmedPicksUsed: collectPicks(),
     solution: state.solution,
     velocityModel: $("velocityModel").value,
-    magnitude: { ML: null, status: "No calculada: el criterio CSN descrito requiere simulación Wood-Anderson y selección/promedio de amplitudes de estaciones dentro de 600 km; falta validar una calibración numérica local para Chile." },
+    magnitude: { ML: null, Mw: null, Mww: null, status: "Este análisis manual no ejecuta por sí solo la estimación automática de magnitud; ML/Mw requieren trazas y respuestas instrumentales, mientras Mww requiere una solución W-phase publicada por el CSN." },
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
@@ -776,6 +778,7 @@ function startMonitor() {
   state.monitor.stationState.clear();
   state.monitor.picks = [];
   state.monitor.events = [];
+  state.monitor.activeEventId = null;
   state.monitor.traces.clear();
   state.monitor.cycles = 0;
   state.monitor.lastReceived = null;
@@ -786,6 +789,7 @@ function startMonitor() {
   centerChile();
   renderMap();
   renderMonitorHistory();
+  renderActiveEventPanel();
   renderMonitorStationStatus();
   renderMonitorTraces();
   updateMonitorMetrics();
@@ -918,12 +922,32 @@ function handleMonitorMessage(message) {
     if (sameEvent >= 0) state.monitor.events[sameEvent] = message.event;
     else state.monitor.events.unshift(message.event);
     state.monitor.events = state.monitor.events.slice(0, 50);
+    state.monitor.activeEventId = message.event.id;
     state.solution = message.event.solution;
     renderMonitorHistory();
+    renderActiveEventPanel();
     updateMonitorMetrics();
     renderMap();
-    setStatus("monitorStatus", `Evento preliminar asociado: ${message.event.stationCount} estaciones · RMS ${Number(message.event.solution.rmsSeconds).toFixed(2)} s. Requiere revisión.`, "success");
+    setStatus("monitorStatus", `Evento preliminar asociado: ${message.event.stationCount} estaciones · RMS ${Number(message.event.solution.rmsSeconds).toFixed(2)} s. Magnitud en evaluación.`, "success");
     toast("Se generó una localización preliminar experimental.");
+    return;
+  }
+  if (type === "magnitude") {
+    const event = state.monitor.events.find(row => row.id === message.eventId);
+    if (event) {
+      event.magnitude = message.magnitude || {};
+      if (state.monitor.activeEventId === event.id || !state.monitor.activeEventId) {
+        state.monitor.activeEventId = event.id;
+      }
+      renderMonitorHistory();
+      renderActiveEventPanel();
+      renderMap();
+      const preferred = event.magnitude?.preferred;
+      const value = preferred && event.magnitude?.[preferred]?.value != null
+        ? `${preferred} ${Number(event.magnitude[preferred].value).toFixed(2)}`
+        : "magnitud no disponible";
+      setStatus("monitorStatus", `Evaluación de magnitud terminada: ${value}. ${event.magnitude.message || ""}`, event.magnitude.status === "error" ? "error" : "success");
+    }
     return;
   }
   if (type === "cycle") {
@@ -1028,18 +1052,114 @@ function renderMonitorHistory() {
       <span class="monitor-event-coords">${Number(solution.latitude).toFixed(3)}° · ${Number(solution.longitude).toFixed(3)}°</span>
       <span class="monitor-event-meta">Prof. ${Number(solution.depthKm).toFixed(1)} km · ${event.stationCount} estaciones (umbral ${event.minimumStations || state.monitor.minStations}–${event.maximumStations || state.monitor.maxStations}) · RMS ${Number(solution.rmsSeconds).toFixed(2)} s</span>
       <span class="monitor-event-meta">Origen UTC: ${escapeHtml(fmtTime(solution.originTime))}</span>
+      <span class="monitor-event-magnitude">${escapeHtml(magnitudeSummary(event.magnitude))}</span>
       <span class="monitor-event-meta">${escapeHtml(event.reviewStatus || "Candidato experimental")} · Ver en mapa ↗</span>
     </button>`;
   }).join("");
   host.querySelectorAll("[data-event-id]").forEach(button => {
-    button.addEventListener("click", () => focusMapOnEvent(button.dataset.eventId));
+    button.addEventListener("click", () => {
+      state.monitor.activeEventId = button.dataset.eventId;
+      focusMapOnEvent(button.dataset.eventId);
+      renderActiveEventPanel();
+    });
   });
+  renderActiveEventPanel();
+}
+
+function magnitudeSummary(magnitude) {
+  if (!magnitude) return "Magnitudes: pendientes";
+  const ml = magnitude.ML?.value;
+  const mw = magnitude.Mw?.value;
+  const mww = magnitude.Mww?.value;
+  const parts = [];
+  if (ml != null) parts.push(`ML ${Number(ml).toFixed(2)}`);
+  if (mw != null) parts.push(`Mw ${Number(mw).toFixed(2)}`);
+  if (mww != null) parts.push(`Mww ${Number(mww).toFixed(2)}`);
+  if (parts.length) return parts.join(" · ");
+  return magnitude.status === "processing" ? "Magnitudes en cálculo" : "Magnitud no disponible · datos insuficientes";
+}
+
+function renderActiveEventPanel() {
+  const panel = $("activeEventPanel");
+  if (!panel) return;
+  const event = state.monitor.events.find(row => row.id === state.monitor.activeEventId) || state.monitor.events[0];
+  if (!event) {
+    $("activeEventStatus").textContent = state.monitor.running ? "MONITOR EN ESCUCHA" : "SIN EVENTO ASOCIADO";
+    $("activeEventTime").textContent = "—";
+    $("activeEventTitle").textContent = "Esperando una localización preliminar";
+    $("activeEventCoordinates").textContent = "Las detecciones aparecerán en sus estaciones reales del mapa.";
+    $("activeEventMagnitude").textContent = "—";
+    $("activeEventMagnitudeType").textContent = "MAGNITUD";
+    $("activeEventDepth").textContent = "—";
+    $("activeEventStations").textContent = "0";
+    $("activeEventRms").textContent = "—";
+    $("activeEventML").textContent = "—";
+    $("activeEventMw").textContent = "—";
+    $("activeEventMww").textContent = "—";
+    $("activeEventMwwSource").classList.add("hidden");
+    $("activeEventMwwSource").removeAttribute("href");
+    $("activeEventMagState").textContent = "Se requiere respuesta instrumental válida y suficientes estaciones.";
+    $("activeEventCenter").disabled = true;
+    return;
+  }
+  const sol = event.solution || {};
+  const magnitude = event.magnitude || {};
+  const preferred = magnitude.preferred;
+  const preferredValue = preferred && magnitude[preferred]?.value != null ? Number(magnitude[preferred].value).toFixed(2) : "—";
+  $("activeEventStatus").textContent = "LOCALIZACIÓN PRELIMINAR · REVISAR";
+  $("activeEventTime").textContent = fmtTime(sol.originTime || event.detectedAt);
+  $("activeEventTitle").textContent = "Epicentro preliminar";
+  $("activeEventCoordinates").textContent = `${Number(sol.latitude).toFixed(3)}° · ${Number(sol.longitude).toFixed(3)}° · ${event.id}`;
+  $("activeEventMagnitude").textContent = preferredValue;
+  $("activeEventMagnitudeType").textContent = preferred || (magnitude.status === "processing" ? "CALCULANDO" : "MAGNITUD");
+  $("activeEventDepth").textContent = Number.isFinite(Number(sol.depthKm)) ? `${Number(sol.depthKm).toFixed(1)} km` : "—";
+  $("activeEventStations").textContent = String(event.stationCount || 0);
+  $("activeEventRms").textContent = Number.isFinite(Number(sol.rmsSeconds)) ? `${Number(sol.rmsSeconds).toFixed(2)} s` : "—";
+  $("activeEventML").textContent = magnitude.ML?.value == null ? "—" : Number(magnitude.ML.value).toFixed(2);
+  $("activeEventMw").textContent = magnitude.Mw?.value == null ? "—" : Number(magnitude.Mw.value).toFixed(2);
+  $("activeEventMww").textContent = magnitude.Mww?.value == null ? "—" : Number(magnitude.Mww.value).toFixed(2);
+  const mwwSource = $("activeEventMwwSource");
+  if (magnitude.Mww?.value != null && magnitude.Mww?.detailUrl) {
+    mwwSource.href = magnitude.Mww.detailUrl;
+    mwwSource.classList.remove("hidden");
+  } else {
+    mwwSource.classList.add("hidden");
+    mwwSource.removeAttribute("href");
+  }
+  $("activeEventMagState").textContent = magnitude.message || magnitude.ML?.message || "Magnitudes en evaluación.";
+  $("activeEventCenter").disabled = false;
+  $("activeEventCenter").onclick = () => focusMapOnEvent(event.id);
+}
+
+function showStationInspector(id) {
+  const panel = $("stationInspector");
+  const station = state.monitor.stations.find(row => stationId(row) === id);
+  if (!panel || !station) return;
+  const live = state.monitor.stationState.get(id);
+  const trace = state.monitor.traces.get(id);
+  $("stationInspectorCode").textContent = id;
+  $("stationInspectorStatus").textContent = live ? "RECIBIENDO" : station.status === "activo" ? "ACTIVA REPORTADA" : "SIN RECEPCIÓN";
+  $("stationInspectorCoordinates").textContent = `${Number(station.latitude).toFixed(4)}° · ${Number(station.longitude).toFixed(4)}° · ${Number(station.elevation || 0).toFixed(0)} m s.n.m.`;
+  $("stationInspectorChannel").textContent = trace?.channel || live?.channel || "—";
+  const age = live?.lastTrace ? Math.max(0, (Date.now() - new Date(live.lastTrace).getTime()) / 1000) : null;
+  $("stationInspectorLatency").textContent = age == null ? (station.latencySeconds == null ? "—" : `${Math.round(station.latencySeconds)} s · CSN`) : `${age.toFixed(1)} s`;
+  $("stationInspectorWaveMeta").textContent = trace ? `${Number(trace.sampleRate).toFixed(0)} Hz · ${fmtTime(trace.end)}` : "Esperando señal";
+  const samples = trace?.samples || [];
+  const max = Math.max(1e-12, ...samples.map(v => Math.abs(Number(v) || 0)));
+  const points = samples.length ? samples.map((v, i) => `${(i / Math.max(1, samples.length - 1) * 260).toFixed(1)},${(27 - (Number(v) / max) * 22).toFixed(1)}`).join(" ") : "0,27 260,27";
+  $("stationInspectorWave").setAttribute("points", points);
+  $("stationInspectorWave").setAttribute("stroke", trace ? "#a73a00" : "#94a3b8");
+  panel.classList.remove("hidden");
+}
+
+function closeStationInspector() {
+  $("stationInspector")?.classList.add("hidden");
 }
 
 function exportMonitorHistory() {
   const payload = {
     application: "SismoAnálisis Chile",
-    version: "0.7.0",
+    version: "0.9.0",
     exportDateUTC: new Date().toISOString(),
     monitoring: {
       startedAtUTC: state.monitor.startedAt,
@@ -1051,7 +1171,8 @@ function exportMonitorHistory() {
     },
     picks: state.monitor.picks,
     events: state.monitor.events,
-    warning: "Detecciones y localizaciones automáticas experimentales. No usar como alerta temprana ni como catálogo oficial. El respaldo FDSN es por ventanas y no es transmisión continua.",
+    magnitudeMethods: { ML: "Wood-Anderson 0.8 s; amplitudes P/S; <600 km; corrección de atenuación provisional no calibrada en Chile", Mw: "Ajuste espectral Brune omega-square experimental; no es W-phase", Mww: "Solución W-phase publicada en el catálogo de tensores de momento del CSN; emparejada por origen y ubicación, no calculada por esta app", mwwMatchTolerance: { timeSeconds: 120, distanceKm: 100 }, switchThreshold: 4.5, thresholdNote: "El umbral 4.5 es operativo y no está fijado por el artículo del CSN." },
+    warning: "Detecciones, magnitudes y localizaciones automáticas experimentales. No usar como alerta temprana ni como catálogo oficial. El respaldo FDSN es por ventanas y no es transmisión continua.",
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
@@ -1071,6 +1192,11 @@ $("stopMonitorButton").addEventListener("click", stopMonitor);
 $("exportMonitorButton").addEventListener("click", exportMonitorHistory);
 $("mapHomeButton").addEventListener("click", centerChile);
 $("mapFullscreenButton").addEventListener("click", toggleMapFullscreen);
+$("stationInspectorClose").addEventListener("click", closeStationInspector);
+$("stationInspectorShowTraces").addEventListener("click", () => {
+  $("stationInspector").classList.add("hidden");
+  $("monitorLiveTraces").scrollIntoView({ behavior: "smooth", block: "center" });
+});
 $("traceAllButton").addEventListener("click", () => { state.monitor.focusStation = null; renderMonitorTraces(); });
 $("minStationDetections").addEventListener("change", () => {
   if (state.monitor.running) return toast("Detén el monitor para cambiar los umbrales de localización.");
@@ -1092,6 +1218,7 @@ updateMonitorAvailability();
 validateStationThresholds();
 initMap();
 renderMap();
+renderActiveEventPanel();
 updateClock();
 setInterval(updateClock, 1000);
 checkHealth();

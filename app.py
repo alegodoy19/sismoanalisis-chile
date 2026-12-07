@@ -29,11 +29,14 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.7 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.9 (research; hosted web app)"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.7.0")
+app = FastAPI(title="SismoAnálisis Chile", version="0.9.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
+
+from magnitude import estimate_ml, estimate_brune_mw, aggregate_brune_results, wood_anderson_amplitude_mm, select_magnitude_branch, select_preferred_magnitude
+from csn_wphase import lookup_csn_mww
 
 
 class ChannelSelection(BaseModel):
@@ -153,7 +156,7 @@ def ready():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.7.0",
+        "version": "0.9.0",
         "ready": True,
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
@@ -165,7 +168,7 @@ def health():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.7.0",
+        "version": "0.9.0",
         "ready": True,
         "sourceChecks": "not-run",
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -183,7 +186,7 @@ def health_sources():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.7"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.9"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
@@ -200,7 +203,7 @@ def health_sources():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.7.0",
+        "version": "0.9.0",
         "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
@@ -209,6 +212,13 @@ def health_sources():
         "availability_service": AVAILABILITY_URL,
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
+
+
+@app.get("/api/magnitude/wphase/status")
+def wphase_catalog_status():
+    """Optional diagnostic for the CSN W-phase/Mww public catalogue."""
+    from csn_wphase import get_csn_wphase_catalog_status
+    return get_csn_wphase_catalog_status()
 
 
 @app.get("/api/stations")
@@ -653,7 +663,7 @@ def _monitor_station_cycle(station: StationSelection, start: str, end: str,
         response = requests.post(
             DATASELECT_URL,
             data="\n".join(selection_lines),
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.7"},
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.9"},
             timeout=25,
         )
     except requests.RequestException as exc:
@@ -1262,7 +1272,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
         "includerestricted": "false",
     }
     response = requests.get(STATION_URL, params=params, timeout=(4, 24),
-                            headers={"User-Agent": "SismoAnalisisChile/0.7"})
+                            headers={"User-Agent": "SismoAnalisisChile/0.9"})
     if response.status_code >= 400:
         raise RuntimeError(f"FDSN Station HTTP {response.status_code}: {response.text[:160]}")
     text = response.text or ""
@@ -1275,7 +1285,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
             xml_params = dict(params)
             xml_params["format"] = "xml"
             response = requests.get(STATION_URL, params=xml_params, timeout=(4, 24),
-                                    headers={"User-Agent": "SismoAnalisisChile/0.7"})
+                                    headers={"User-Agent": "SismoAnalisisChile/0.9"})
             response.raise_for_status()
             inventory = _stationxml_to_inventory(response.content)
     if not inventory:
@@ -1286,7 +1296,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
 def _fetch_seedlink_status_rows() -> tuple[list[tuple[str, str, str]], bool]:
     try:
         page = requests.get(MONITOR_INDEX_URL, timeout=(3, 7),
-                            headers={"User-Agent": "SismoAnalisisChile/0.7"})
+                            headers={"User-Agent": "SismoAnalisisChile/0.9"})
         if page.status_code != 200 or not page.text:
             return [], False
         parser = _SeedLinkMonitorHTMLParser()
@@ -1362,10 +1372,11 @@ def discover_live_stations(progress=None) -> tuple[list[dict[str, Any]], dict[st
 
 
 class _AutoNetworkAssociator:
-    """Conservative multi-station association with a single async solver worker."""
-    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12):
+    """Conservative multi-station association with asynchronous location and magnitude workers."""
+    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12, magnitude_callback=None):
         from collections import deque
         self.emit = emit
+        self.magnitude_callback = magnitude_callback
         self.min_stations = max(3, min(20, int(min_stations)))
         self.max_stations = max(self.min_stations, min(28, int(max_stations)))
         self.picks = deque(maxlen=500)
@@ -1556,6 +1567,12 @@ class _AutoNetworkAssociator:
                     "maximumStations": self.max_stations,
                     "solution": solution,
                     "picks": selected,
+                    "magnitude": {
+                        "status": "processing", "threshold": 4.5,
+                        "branch": "por determinar", "ML": None, "Mw": None, "Mww": None,
+                        "preferred": None,
+                        "message": "Calculando amplitudes Wood–Anderson y evaluando el método espectral.",
+                    },
                     "reviewStatus": "Automático experimental; requiere revisión sismológica.",
                 }
                 if duplicate_index is not None:
@@ -1576,6 +1593,13 @@ class _AutoNetworkAssociator:
                     self.events = self.events[-50:]
                 detected_event = event
             self.emit({"type": "event", "event": detected_event, "updated": duplicate_index is not None})
+            if self.magnitude_callback:
+                try:
+                    self.magnitude_callback(detected_event)
+                except Exception as exc:
+                    self.emit({"type": "magnitude", "eventId": detected_event["id"],
+                               "magnitude": {"status": "error", "ML": None, "Mw": None, "Mww": None,
+                                             "preferred": None, "message": f"No se pudo iniciar el cálculo de magnitud: {str(exc)[:160]}"}})
         finally:
             self._solve_lock.release()
 
@@ -1592,10 +1616,19 @@ class _AutomaticMonitorWorker:
         self.stations: list[dict[str, Any]] = []
         self.station_map: dict[tuple[str, str], dict[str, Any]] = {}
         self.buffers: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self.buffer_lock = threading.RLock()
+        self.magnitude_active: set[str] = set()
+        self.magnitude_pending: dict[str, dict[str, Any]] = {}
+        self.magnitude_lock = threading.Lock()
+        self.mww_retry_timers: dict[str, threading.Timer] = {}
+        self.mww_retry_lock = threading.Lock()
         self.last_pick_eval: dict[tuple[str, str, str, str], float] = {}
         self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
         self.pick_signatures: set[str] = set()
-        self.associator = _AutoNetworkAssociator(self.emit, self.min_stations, self.max_stations)
+        self.associator = _AutoNetworkAssociator(
+            self.emit, self.min_stations, self.max_stations,
+            magnitude_callback=self._start_event_magnitude,
+        )
         self.mode = ""
 
     def emit(self, payload: dict[str, Any]):
@@ -1610,6 +1643,13 @@ class _AutomaticMonitorWorker:
 
     def stop(self):
         self.stop_event.set()
+        with self.mww_retry_lock:
+            for timer in self.mww_retry_timers.values():
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self.mww_retry_timers.clear()
         try:
             conn = getattr(self.client, "conn", None)
             if conn is not None:
@@ -1734,6 +1774,349 @@ class _AutomaticMonitorWorker:
         except Exception as exc:
             self.emit({"type": "status", "status": "processing_warning", "message": f"No se pudo procesar una traza: {str(exc)[:140]}"})
 
+    def _start_event_magnitude(self, event: dict[str, Any]):
+        """Queue the latest event revision; rerun after new stations improve it."""
+        event_id = str(event.get("id", ""))
+        if not event_id:
+            return
+        snapshot = json.loads(json.dumps(event))
+        with self.magnitude_lock:
+            if event_id in self.magnitude_active:
+                # A better duplicate solution can arrive while a magnitude job is
+                # downloading StationXML. Keep only the newest revision to avoid
+                # overlapping identical network requests.
+                self.magnitude_pending[event_id] = snapshot
+                return
+            self.magnitude_active.add(event_id)
+        threading.Thread(
+            target=self._magnitude_worker,
+            args=(event_id, snapshot),
+            name="sismo-event-magnitude", daemon=True,
+        ).start()
+
+    def _magnitude_worker(self, event_id: str, event: dict[str, Any]):
+        current = event
+        try:
+            while not self.stop_event.is_set():
+                self._calculate_event_magnitude(current)
+                with self.magnitude_lock:
+                    current = self.magnitude_pending.pop(event_id, None)
+                    if current is None:
+                        self.magnitude_active.discard(event_id)
+                        return
+        finally:
+            with self.magnitude_lock:
+                self.magnitude_active.discard(event_id)
+                self.magnitude_pending.pop(event_id, None)
+
+    def _cancel_mww_retry(self, event_id: str):
+        with self.mww_retry_lock:
+            timer = self.mww_retry_timers.pop(event_id, None)
+        if timer:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _schedule_mww_retry(self, event: dict[str, Any], magnitude: dict[str, Any], attempt: int = 1):
+        """Recheck the CSN W-phase catalogue every five minutes after origin.
+
+        The CSN describes iterative W-phase solutions after the initial origin;
+        retries are capped so they cannot accumulate indefinitely on free hosting.
+        """
+        if self.stop_event.is_set() or attempt > 5:
+            return
+        event_id = str(event.get("id", ""))
+        if not event_id:
+            return
+        snapshot = json.loads(json.dumps(event))
+        mag_snapshot = json.loads(json.dumps(magnitude))
+        timer = threading.Timer(300.0, self._retry_mww_catalog, args=(snapshot, mag_snapshot, attempt))
+        timer.daemon = True
+        with self.mww_retry_lock:
+            old = self.mww_retry_timers.pop(event_id, None)
+            if old:
+                old.cancel()
+            self.mww_retry_timers[event_id] = timer
+        timer.start()
+
+    def _retry_mww_catalog(self, event: dict[str, Any], magnitude: dict[str, Any], attempt: int):
+        event_id = str(event.get("id", ""))
+        with self.mww_retry_lock:
+            self.mww_retry_timers.pop(event_id, None)
+        if self.stop_event.is_set():
+            return
+        solution = event.get("solution") or {}
+        try:
+            result = lookup_csn_mww(
+                str(solution["originTime"]), float(solution["latitude"]), float(solution["longitude"])
+            )
+        except Exception as exc:
+            result = {"value": None, "type": "Mww", "status": "source_unavailable",
+                      "message": f"Consulta W-phase fallida: {str(exc)[:160]}",
+                      "source": "Centro Sismológico Nacional",
+                      "sourceUrl": "https://www.csn.uchile.cl/focalmechanism/"}
+        updated = json.loads(json.dumps(magnitude))
+        updated["Mww"] = result
+        if result.get("value") is not None:
+            updated.update({
+                "preferred": "Mww", "branch": "wphase", "status": "complete",
+                "message": "Mww publicada por el CSN mediante inversión de fase W. Sustituye la estimación provisional anterior como magnitud preferida.",
+            })
+        else:
+            updated["mwwRetryCount"] = attempt
+            updated["message"] = (
+                "Mww todavía no aparece en el catálogo W-phase del CSN. "
+                "Se conserva Mw Brune como estimación experimental cuando es admisible; para eventos grandes no se fuerza una magnitud preferida."
+            )
+        with self.associator._lock:
+            for stored in self.associator.events:
+                if stored.get("id") == event_id:
+                    stored["magnitude"] = updated
+                    break
+        self.emit({"type": "magnitude", "eventId": event_id, "magnitude": updated})
+        if result.get("value") is None and attempt < 5 and float((updated.get("ML") or {}).get("value") or 0) >= 4.5:
+            self._schedule_mww_retry(event, updated, attempt + 1)
+
+    def _calculate_event_magnitude(self, event: dict[str, Any]):
+        """Calculate ML, use published CSN Mww when matched, and keep Brune Mw distinct."""
+        event_id = event["id"]
+        try:
+            from obspy import Trace, read_inventory, UTCDateTime
+            from obspy.geodetics import gps2dist_azimuth
+
+            solution = event.get("solution") or {}
+            event_lat = float(solution["latitude"])
+            event_lon = float(solution["longitude"])
+            depth_km = float(solution.get("depthKm", 0.0))
+            picks_by_station: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+            for pick in event.get("picks", []):
+                key = (str(pick.get("network", "")), str(pick.get("station", "")))
+                phase = str(pick.get("phase", "")).upper()
+                if phase in {"P", "S"}:
+                    current = picks_by_station.setdefault(key, {})
+                    if phase not in current:
+                        current[phase] = pick
+
+            ml_rows: list[dict[str, Any]] = []
+            # Retain response-corrected traces for a possible Brune pass. The
+            # expensive spectral fit is deferred until ML selects the Mw branch.
+            brune_candidates: list[dict[str, Any]] = []
+            brune_rows: list[dict[str, Any]] = []
+            station_results: list[dict[str, Any]] = []
+            for station_key, phases in picks_by_station.items():
+                if self.stop_event.is_set():
+                    break
+                if "P" not in phases:
+                    continue
+                meta = self.station_map.get(station_key)
+                if not meta:
+                    continue
+                with self.buffer_lock:
+                    snapshots = []
+                    for key, buf in self.buffers.items():
+                        if key[0:2] != station_key or key[3][-1:].upper() not in {"N", "E", "1", "2"}:
+                            continue
+                        snapshots.append((key, {
+                            "data": np.asarray(buf["data"], dtype=np.float64).copy(),
+                            "start": buf["start"], "sr": float(buf["sr"]),
+                        }))
+                if not snapshots:
+                    continue
+
+                pick_times = [parse_utc(row["time"]).timestamp() for row in phases.values() if row.get("time")]
+                if not pick_times:
+                    continue
+                inv_start = datetime.fromtimestamp(min(pick_times) - 12, timezone.utc)
+                inv_end = datetime.fromtimestamp(max(pick_times) + 18, timezone.utc)
+                channel_codes = sorted({key[3] for key, _ in snapshots})
+                location_codes = sorted({key[2] or "--" for key, _ in snapshots})
+                params = {
+                    "format": "xml", "level": "response",
+                    "network": station_key[0], "station": station_key[1],
+                    "location": ",".join(location_codes),
+                    "channel": ",".join(channel_codes),
+                    "starttime": iso_utc(inv_start), "endtime": iso_utc(inv_end),
+                    "includerestricted": "false",
+                }
+                try:
+                    response = HTTP.get(STATION_URL, params=params, timeout=(5, 22))
+                    if response.status_code >= 400 or not response.content:
+                        continue
+                    inventory = read_inventory(io.BytesIO(response.content), format="STATIONXML")
+                except Exception:
+                    continue
+
+                phase_windows: list[tuple[float, float]] = []
+                if "P" in phases:
+                    pt = parse_utc(phases["P"]["time"]).timestamp()
+                    phase_windows.append((pt - 0.5, pt + 5.0))
+                if "S" in phases:
+                    st = parse_utc(phases["S"]["time"]).timestamp()
+                    phase_windows.append((st - 0.5, st + 10.0))
+
+                distance_m, _, _ = gps2dist_azimuth(
+                    event_lat, event_lon, float(meta["latitude"]), float(meta["longitude"])
+                )
+                epicentral_km = float(distance_m) / 1000.0
+                hypocentral_km = math.hypot(epicentral_km, depth_km)
+                station_ml_amplitudes = []
+                station_brune_candidates = []
+                for key, buf in snapshots:
+                    sr = buf["sr"]
+                    if sr < 10 or len(buf["data"]) < int(sr * 12):
+                        continue
+                    tr = Trace(data=buf["data"], header={
+                        "network": key[0], "station": key[1], "location": key[2],
+                        "channel": key[3], "sampling_rate": sr, "starttime": buf["start"],
+                    })
+                    nyquist = sr / 2.0
+                    pre_filt = (max(0.02, min(0.05, nyquist * 0.02)),
+                                max(0.08, min(0.15, nyquist * 0.06)),
+                                min(12.0, nyquist * 0.65), min(18.0, nyquist * 0.85))
+                    if not (pre_filt[0] < pre_filt[1] < pre_filt[2] < pre_filt[3] < nyquist):
+                        continue
+                    try:
+                        tr.detrend("demean")
+                        tr.detrend("linear")
+                        tr.taper(max_percentage=0.04, type="cosine")
+                        tr.remove_response(
+                            inventory=inventory, output="DISP", pre_filt=pre_filt,
+                            water_level=60, taper=False,
+                        )
+                    except Exception:
+                        continue
+                    amp = wood_anderson_amplitude_mm(tr, phase_windows)
+                    if amp is not None:
+                        station_ml_amplitudes.append(float(amp))
+                    if "P" in phases and "S" in phases:
+                        st = parse_utc(phases["S"]["time"]).timestamp()
+                        pt = parse_utc(phases["P"]["time"]).timestamp()
+                        # Brune fits only need horizontals with an S pick and
+                        # a pre-event noise window. Store copies; fit only if
+                        # the final ML result selects the Mw branch.
+                        station_brune_candidates.append({
+                            "trace": tr.copy(),
+                            "signalWindow": (st + 0.25, st + 12.25),
+                            "noiseWindow": (pt - 12.0, pt - 2.0),
+                            "distanceKm": hypocentral_km,
+                            "network": station_key[0],
+                            "station": station_key[1],
+                        })
+                if station_ml_amplitudes:
+                    station_amp = max(station_ml_amplitudes)
+                    ml_rows.append({
+                        "network": station_key[0], "station": station_key[1],
+                        "amplitudeMm": station_amp,
+                        "epicentralDistanceKm": epicentral_km,
+                        "hypocentralDistanceKm": hypocentral_km,
+                    })
+                brune_candidates.extend(station_brune_candidates)
+                station_results.append({
+                    "network": station_key[0], "station": station_key[1],
+                    "woodAndersonComponents": len(station_ml_amplitudes),
+                    "bruneFits": 0,
+                    "hypocentralDistanceKm": round(hypocentral_km, 1),
+                })
+
+            ml = estimate_ml(ml_rows)
+            mww: dict[str, Any] = {
+                "value": None, "type": "Mww", "status": "not_checked",
+                "method": "Inversión de fase W", "source": "Centro Sismológico Nacional",
+                "sourceUrl": "https://www.csn.uchile.cl/focalmechanism/",
+                "message": "Mww se consulta cuando ML preliminar alcanza el umbral operativo 4,5.",
+            }
+            # Check the published CSN W-phase catalogue independently of the
+            # local ML calculation: response metadata can be incomplete even
+            # when the CSN has a valid Mww solution for the same earthquake.
+            mww = lookup_csn_mww(
+                str(solution.get("originTime", "")), event_lat, event_lon
+            )
+            magnitude: dict[str, Any] = {
+                "status": "complete", "threshold": 4.5,
+                "ML": ml, "Mw": None, "Mww": mww, "preferred": None,
+                "stationDetails": station_results,
+                "branch": "unresolved",
+                "thresholdMeaning": "4.5 es el umbral operativo solicitado para cambiar de rama; no es un umbral establecido por el artículo del CSN.",
+            }
+            if mww.get("value") is not None:
+                self._cancel_mww_retry(event_id)
+                magnitude.update({
+                    "branch": "wphase", "preferred": "Mww", "status": "complete",
+                    "message": "Mww procede de una solución de fase W publicada por el CSN, asociada al evento por tiempo y ubicación. Es una referencia externa del CSN, no una inversión W ejecutada por esta aplicación.",
+                })
+            elif ml.get("value") is None:
+                magnitude.update({
+                    "status": "insufficient_data", "message": ml.get("message"),
+                    "preferred": None,
+                })
+            elif select_magnitude_branch(float(ml["value"]), 4.5) == "ML":
+                magnitude.update({
+                    "branch": "local", "preferred": "ML",
+                    "message": "Se aplica ML para valores preliminares menores que 4,5. El resultado es experimental y la atenuación aún no está calibrada regionalmente para Chile.",
+                    "thresholdCaution": 4.3 <= float(ml["value"]) <= 4.7,
+                })
+            else:
+                # Brune Mw is a distinct spectral estimate; it is never labelled Mww.
+                brune_by_station: dict[tuple[str, str], list[dict[str, Any]]] = {}
+                for candidate in brune_candidates:
+                    if self.stop_event.is_set():
+                        break
+                    fit = estimate_brune_mw(
+                        candidate["trace"],
+                        signal_window=candidate["signalWindow"],
+                        noise_window=candidate["noiseWindow"],
+                        distance_km=candidate["distanceKm"],
+                    )
+                    if fit:
+                        key = (candidate["network"], candidate["station"])
+                        brune_by_station.setdefault(key, []).append(fit)
+                for station_key, fits in brune_by_station.items():
+                    best = min(fits, key=lambda row: row["spectralLogRms"])
+                    brune_rows.append({**best, "network": station_key[0], "station": station_key[1]})
+                for detail in station_results:
+                    detail["bruneFits"] = len(brune_by_station.get(
+                        (detail["network"], detail["station"]), []
+                    ))
+                mw = aggregate_brune_results(brune_rows)
+                magnitude["Mw"] = mw
+                preliminary_ml = float(ml["value"])
+                preferred_after_brune = select_preferred_magnitude(
+                    preliminary_ml, mw.get("value"), mww.get("value")
+                )
+                if preferred_after_brune == "Mw":
+                    magnitude.update({
+                        "branch": "moment", "preferred": "Mw", "status": "partial",
+                        "message": "No se encontró aún una solución Mww coincidente en el catálogo CSN. Se muestra Mw espectral Brune como estimación experimental de respaldo, no como Mww.",
+                        "thresholdCaution": 4.5 <= preliminary_ml <= 4.7,
+                    })
+                elif mw.get("value") is not None and preliminary_ml >= 6.5:
+                    magnitude.update({
+                        "branch": "large_event_waiting_wphase", "preferred": None, "status": "partial",
+                        "message": "El tamaño preliminar es alto y no se encontró Mww publicada por el CSN. Mw Brune se conserva solo como diagnóstico y no se selecciona como magnitud preferida; se requiere fase W/tensor de momento.",
+                    })
+                else:
+                    magnitude.update({
+                        "branch": "moment_pending", "preferred": None,
+                        "status": "partial",
+                        "message": "ML preliminar alcanzó 4,5, pero no se encontró una Mww coincidente ni se obtuvieron tres espectros S válidos para Mw Brune. No se fuerza una magnitud preferida.",
+                    })
+                if preliminary_ml >= 4.5 and mww.get("status") in {"not_found", "source_unavailable", "detail_unavailable"}:
+                    self._schedule_mww_retry(event, magnitude, attempt=1)
+            with self.associator._lock:
+                for stored in self.associator.events:
+                    if stored.get("id") == event_id:
+                        stored["magnitude"] = magnitude
+                        break
+            self.emit({"type": "magnitude", "eventId": event_id, "magnitude": magnitude})
+        except Exception as exc:
+            magnitude = {
+                "status": "error", "ML": None, "Mw": None, "Mww": None, "preferred": None,
+                "message": f"Error en cálculo de magnitud: {str(exc)[:220]}",
+                "warning": "No se generó una magnitud por falta de datos o respuesta instrumental válida.",
+            }
+            self.emit({"type": "magnitude", "eventId": event_id, "magnitude": magnitude})
+
     def _process_trace(self, trace):
         from obspy import Trace
         net = str(getattr(trace.stats, "network", ""))
@@ -1747,36 +2130,40 @@ class _AutomaticMonitorWorker:
         sr = float(trace.stats.sampling_rate)
         data = np.asarray(trace.data, dtype=np.float64)
         start_ts = float(trace.stats.starttime.timestamp)
-        buf = self.buffers.get(key)
-        if buf is None or abs(float(buf["sr"]) - sr) > 1e-6:
-            self.buffers[key] = {"data": data.copy(), "start": trace.stats.starttime, "sr": sr, "last_end": start_ts + len(data) / sr}
-        else:
-            expected = float(buf["last_end"])
-            delta = start_ts - expected
-            if delta > max(0.25, 2.0 / sr) or delta < -max(2.0 / sr, 0.25):
-                # Large gaps and out-of-order segments reset the detector buffer.
+        with self.buffer_lock:
+            buf = self.buffers.get(key)
+            if buf is None or abs(float(buf["sr"]) - sr) > 1e-6:
                 self.buffers[key] = {"data": data.copy(), "start": trace.stats.starttime, "sr": sr, "last_end": start_ts + len(data) / sr}
             else:
-                overlap = max(0, int(round(-delta * sr)))
-                new_data = data[overlap:] if overlap < len(data) else np.asarray([], dtype=np.float64)
-                if new_data.size:
-                    buf["data"] = np.concatenate((buf["data"], new_data))
-                    buf["last_end"] = start_ts + len(data) / sr
-                max_samples = int(sr * 100)
-                if len(buf["data"]) > max_samples:
-                    trim = len(buf["data"]) - max_samples
-                    buf["data"] = buf["data"][trim:]
-                    buf["start"] = buf["start"] + (trim / sr)
-        current = self.buffers[key]
+                expected = float(buf["last_end"])
+                delta = start_ts - expected
+                if delta > max(0.25, 2.0 / sr) or delta < -max(2.0 / sr, 0.25):
+                    self.buffers[key] = {"data": data.copy(), "start": trace.stats.starttime, "sr": sr, "last_end": start_ts + len(data) / sr}
+                else:
+                    overlap = max(0, int(round(-delta * sr)))
+                    new_data = data[overlap:] if overlap < len(data) else np.asarray([], dtype=np.float64)
+                    if new_data.size:
+                        buf["data"] = np.concatenate((buf["data"], new_data))
+                        buf["last_end"] = start_ts + len(data) / sr
+                    # Retain 240 s so older P arrivals remain available when
+                    # the network association completes and magnitude is computed.
+                    max_samples = int(sr * 240)
+                    if len(buf["data"]) > max_samples:
+                        trim = len(buf["data"]) - max_samples
+                        buf["data"] = buf["data"][trim:]
+                        buf["start"] = buf["start"] + (trim / sr)
+            current = self.buffers[key]
+            current_data = np.asarray(current["data"], dtype=np.float64).copy()
+            current_start = current["start"]
         now = time.time()
         comp = cha[-1:].upper()
-        if len(current["data"]) >= int(sr * 10) and now - self.last_pick_eval.get(key, 0) >= 4:
+        if len(current_data) >= int(sr * 10) and now - self.last_pick_eval.get(key, 0) >= 4:
             self.last_pick_eval[key] = now
             if comp in {"Z", "N", "E", "1", "2"}:
                 try:
-                    analysis_trace = Trace(data=np.asarray(current["data"], dtype=np.float64).copy(), header={
+                    analysis_trace = Trace(data=current_data.copy(), header={
                         "network": net, "station": sta, "location": loc, "channel": cha,
-                        "sampling_rate": sr, "starttime": current["start"],
+                        "sampling_rate": sr, "starttime": current_start,
                     })
                     analysis_trace.detrend("demean")
                     analysis_trace.detrend("linear")
@@ -1804,10 +2191,10 @@ class _AutomaticMonitorWorker:
 
         if now - self.last_trace_emit.get(key, 0) >= 10:
             self.last_trace_emit[key] = now
-            samples = downsample(np.asarray(current["data"]), max_points=220)
-            peak = float(np.nanmax(np.abs(current["data"]))) if len(current["data"]) else 0.0
+            samples = downsample(current_data, max_points=220)
+            peak = float(np.nanmax(np.abs(current_data))) if len(current_data) else 0.0
             self.emit({"type": "trace", "network": net, "station": sta, "channel": cha,
-                       "start": iso_utc(current["start"]), "end": iso_utc(trace.stats.endtime),
+                       "start": iso_utc(current_start), "end": iso_utc(trace.stats.endtime),
                        "sampleRate": sr, "samples": samples, "peak": peak,
                        "lat": meta["latitude"], "lon": meta["longitude"]})
 
@@ -1867,7 +2254,7 @@ _monitor_worker: _AutomaticMonitorWorker | None = None
 @app.get("/api/monitor/config")
 def monitor_config():
     return {
-        "applicationVersion": "0.7.0",
+        "applicationVersion": "0.9.0",
         "mode": "automatic-network-monitor",
         "discoveryCacheSeconds": DISCOVERY_CACHE_SECONDS,
         "seedlinkEnabled": SEEDLINK_ENABLED,
