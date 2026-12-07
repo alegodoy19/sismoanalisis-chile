@@ -39,8 +39,21 @@ class MagnitudeMethodTests(unittest.TestCase):
              "epicentralDistanceKm": 600, "hypocentralDistanceKm": 600},
         ]
         result = estimate_ml(rows)
-        self.assertEqual(result["status"], "insufficient_stations")
+        self.assertEqual(result["status"], "preliminary_low_confidence")
         self.assertEqual(result["stationsUsed"], 2)
+        self.assertTrue(all(row["station"] in {"A", "B"} for row in result["stations"]))
+
+    def test_brune_two_station_result_is_retained_as_low_confidence(self):
+        target_mw = 5.1
+        moment_nm = 10 ** ((target_mw + 10.7) * 1.5) / 1e7
+        result = aggregate_brune_results([
+            {"momentNm": moment_nm, "mw": target_mw, "network": "CI", "station": "A"},
+            {"momentNm": moment_nm * 1.08, "mw": target_mw + 0.02, "network": "CI", "station": "B"},
+        ], minimum_stations=2)
+        self.assertIsNotNone(result["value"])
+        self.assertEqual(result["stationsUsed"], 2)
+        self.assertEqual(result["status"], "preliminary_low_confidence")
+        self.assertIn("baja confianza", result["warning"])
 
     def test_threshold_boundary(self):
         self.assertEqual(select_magnitude_branch(4.49), "ML")

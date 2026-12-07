@@ -78,20 +78,20 @@ def _safe_log10(value: float) -> float:
     return math.log10(max(float(value), 1e-30))
 
 
-def wood_anderson_amplitude_mm(trace, phase_windows: list[tuple[float, float]]) -> float | None:
-    """Return max zero-to-peak WA amplitude in mm over P/S windows.
+def wood_anderson_measurement(trace, phase_windows: list[tuple[float, float]]) -> dict[str, Any]:
+    """Return a Wood-Anderson amplitude plus explicit diagnostics.
 
-    `trace` must already have instrument response removed to displacement in m.
-    The displacement-form PAZ uses two zeros at the origin. The synthetic WA
-    sensitivity is 2080 and the output is converted to mm.
+    Input must be response-corrected ground displacement in metres. Amplitude
+    is zero-to-peak derived from half peak-to-peak in each P/S window.
     """
     try:
         from obspy import UTCDateTime
         wa = trace.copy()
         wa.detrend("demean")
         wa.detrend("linear")
-        wa.simulate(paz_simulate=WOOD_ANDERSON, water_level=60, zero_mean=True, taper=True)
-        amplitudes: list[float] = []
+        wa.taper(max_percentage=0.04, type="cosine")
+        wa.simulate(paz_simulate=WOOD_ANDERSON, water_level=60, zero_mean=True, taper=False)
+        amplitudes: list[dict[str, Any]] = []
         for start_ts, end_ts in phase_windows:
             if end_ts <= start_ts:
                 continue
@@ -101,17 +101,48 @@ def wood_anderson_amplitude_mm(trace, phase_windows: list[tuple[float, float]]) 
             data = np.asarray(segment.data, dtype=np.float64)
             if data.size < 8 or not np.all(np.isfinite(data)):
                 continue
-            data = data - np.mean(data)
-            amplitudes.append(float(np.max(np.abs(data))) * 1000.0)
+            data = data - float(np.mean(data))
+            # Peak-to-peak/2 is more robust to a small residual offset than max(abs()).
+            amplitude_mm = float((np.max(data) - np.min(data)) * 0.5 * 1000.0)
+            if math.isfinite(amplitude_mm) and amplitude_mm > 0:
+                amplitudes.append({"start": float(start_ts), "end": float(end_ts),
+                                   "amplitudeMm": amplitude_mm, "measurement": "half_peak_to_peak_zero_to_peak"})
         if not amplitudes:
-            return None
-        value = max(amplitudes)
-        return value if math.isfinite(value) and value > 0 else None
-    except Exception:
-        return None
+            return {"amplitudeMm": None, "status": "no_phase_window_samples",
+                    "message": "La traza corregida no contiene suficientes muestras en las ventanas P/S."}
+        strongest = max(amplitudes, key=lambda item: item["amplitudeMm"])
+        return {"amplitudeMm": strongest["amplitudeMm"], "status": "ok",
+                "windowAmplitudes": amplitudes, "channel": str(trace.stats.channel),
+                "units": "mm", "measurement": strongest.get("measurement", "half_peak_to_peak_zero_to_peak")}
+    except Exception as exc:
+        return {"amplitudeMm": None, "status": "wood_anderson_error",
+                "message": str(exc)[:180], "channel": str(getattr(trace.stats, "channel", ""))}
 
 
-def estimate_ml(amplitude_rows: list[dict[str, Any]]) -> dict[str, Any]:
+def wood_anderson_amplitude_mm(trace, phase_windows: list[tuple[float, float]]) -> float | None:
+    """Compatibility wrapper returning only the measured amplitude in mm."""
+    return wood_anderson_measurement(trace, phase_windows).get("amplitudeMm")
+
+
+def magnitude_diagnostic_single_station(amplitude_mm: float, epicentral_distance_km: float,
+                                        hypocentral_distance_km: float) -> dict[str, Any]:
+    """Return a one-station ML diagnostic without promoting it to network ML."""
+    try:
+        amp = float(amplitude_mm)
+        de = float(epicentral_distance_km)
+        rh = float(hypocentral_distance_km)
+        if not all(math.isfinite(v) for v in (amp, de, rh)) or amp <= 0 or not (0 < de < 600 and rh > 0):
+            raise ValueError("Amplitud o distancia fuera del dominio ML.")
+        station_ml = math.log10(amp) + math.log10(rh / 100.0) + 0.00301 * (rh - 100.0) + 3.0
+        return {"value": round(station_ml, 2), "status": "single_station_diagnostic",
+                "confidence": "muy baja · una estación; no es magnitud de red",
+                "amplitudeMm": amp, "epicentralDistanceKm": de, "hypocentralDistanceKm": rh,
+                "warning": "Diagnóstico de una sola estación. No se presenta como magnitud de evento ni como ML de red."}
+    except Exception as exc:
+        return {"value": None, "status": "unavailable", "message": str(exc)[:160]}
+
+
+def estimate_ml(amplitude_rows: list[dict[str, Any]], minimum_stations: int = 2) -> dict[str, Any]:
     """Estimate ML using WA amplitude and a generic Bakun-Joyner correction.
 
     For each station, use one maximum P/S WA zero-to-peak amplitude in mm.
@@ -142,13 +173,15 @@ def estimate_ml(amplitude_rows: list[dict[str, Any]]) -> dict[str, Any]:
         if math.isfinite(ml):
             valid.append({**row, "stationML": ml, "distanceCorrection": correction})
 
-    if len(valid) < 3:
+    minimum_stations = max(2, min(3, int(minimum_stations)))
+    if len(valid) < minimum_stations:
         return {
             "value": None,
             "status": "insufficient_stations",
             "stationsUsed": len(valid),
+            "minimumStations": minimum_stations,
             "stations": valid,
-            "message": "ML requiere al menos tres estaciones con respuesta instrumental y amplitud WA válida a menos de 600 km.",
+            "message": f"ML requiere al menos {minimum_stations} estaciones con respuesta instrumental y amplitud Wood–Anderson válida a menos de 600 km.",
         }
 
     # CSN's description averages corrected amplitudes, rather than averaging
@@ -158,9 +191,12 @@ def estimate_ml(amplitude_rows: list[dict[str, Any]]) -> dict[str, Any]:
     ml_value = _safe_log10(mean_corrected) + 3.0
     per_station = [float(row["stationML"]) for row in valid]
     scatter = float(np.std(per_station, ddof=1)) if len(per_station) > 1 else None
+    low_confidence = len(valid) == 2
     return {
         "value": round(ml_value, 2),
-        "status": "experimental",
+        "status": "preliminary_low_confidence" if low_confidence else "experimental",
+        "confidence": "baja · 2 estaciones" if low_confidence else "provisional · 3 o más estaciones",
+        "minimumStations": minimum_stations,
         "stationsUsed": len(valid),
         "stations": valid,
         "meanCorrectedAmplitudeMm": mean_corrected,
@@ -169,7 +205,8 @@ def estimate_ml(amplitude_rows: list[dict[str, Any]]) -> dict[str, Any]:
         "amplitudeUnits": "mm",
         "distanceUnits": "km",
         "distanceCorrection": "Bakun & Joyner (1984), central California; no calibrada para Chile",
-        "warning": "Estimación experimental. El artículo del CSN establece la simulación Wood-Anderson (T0=0,8 s), la referencia 0,001 mm a 100 km, estaciones a <600 km y promedio de amplitudes P/S. La corrección 0,00301 km−1 no es una calibración regional chilena.",
+        "warning": ("Estimación preliminar de baja confianza basada en solo dos estaciones. " if low_confidence else "Estimación experimental. ") +
+                   "El artículo del CSN establece la simulación Wood-Anderson (T0=0,8 s), la referencia 0,001 mm a 100 km, estaciones a <600 km y promedio de amplitudes P/S. La corrección 0,00301 km−1 no es una calibración regional chilena.",
     }
 
 
@@ -327,23 +364,26 @@ def estimate_brune_mw(trace_disp, signal_window: tuple[float, float],
         return None
 
 
-def aggregate_brune_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def aggregate_brune_results(rows: list[dict[str, Any]], minimum_stations: int = 2) -> dict[str, Any]:
     valid = [r for r in rows if r and math.isfinite(float(r.get("momentNm", math.nan))) and float(r["momentNm"]) > 0]
-    if len(valid) < 3:
+    minimum_stations = max(2, min(3, int(minimum_stations)))
+    if len(valid) < minimum_stations:
         return {
             "value": None,
             "status": "insufficient_stations",
             "stationsUsed": len(valid),
+            "minimumStations": minimum_stations,
             "stations": valid,
-            "message": "Mw espectral Brune requiere al menos tres estaciones con respuesta válida y espectro S con SNR suficiente.",
+            "message": f"Mw espectral Brune requiere al menos {minimum_stations} estaciones con respuesta válida y espectro S con SNR suficiente.",
         }
     moments = np.asarray([float(row["momentNm"]) for row in valid], dtype=float)
     median_moment = float(np.median(moments))
     mw = (2.0 / 3.0) * math.log10(median_moment * 1e7) - 10.7
     station_mws = [float(row["mw"]) for row in valid]
     scatter = float(np.std(station_mws, ddof=1)) if len(station_mws) > 1 else None
-    status = "experimental"
-    warning = "Mw espectral Brune experimental; usa parámetros de propagación y fuente asumidos. No es una solución W-phase ni una magnitud oficial del CSN."
+    low_confidence = len(valid) == 2
+    status = "preliminary_low_confidence" if low_confidence else "experimental"
+    warning = ("Mw Brune preliminar de baja confianza con dos estaciones. " if low_confidence else "") + "Mw espectral Brune experimental; usa parámetros de propagación y fuente asumidos. No es una solución W-phase ni una magnitud oficial del CSN."
     if mw >= 6.5:
         status = "large_event_review"
         warning += " Para eventos grandes se recomienda una inversión de fase W (Mww) o inversión de tensor de momento; esta estimación Brune no debe considerarse definitiva."
@@ -351,6 +391,7 @@ def aggregate_brune_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "value": round(float(mw), 2),
         "status": status,
         "stationsUsed": len(valid),
+        "confidence": "baja · 2 estaciones" if low_confidence else "provisional · 3 o más estaciones",
         "stations": valid,
         "momentNmMedian": median_moment,
         "stationScatter": round(scatter, 2) if scatter is not None else None,

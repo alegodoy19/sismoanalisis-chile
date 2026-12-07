@@ -15,7 +15,7 @@ from typing import Any
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from html.parser import HTMLParser
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 import requests
@@ -81,7 +81,7 @@ class PickInput(BaseModel):
 
 
 class LocateRequest(BaseModel):
-    picks: list[PickInput] = Field(min_length=4, max_length=80)
+    picks: list[PickInput] = Field(min_length=3, max_length=120)
     model: str = "iasp91"
 
 
@@ -89,14 +89,16 @@ class MonitorCycleRequest(BaseModel):
     """A short polling window requested by an active browser monitor session."""
     start: str
     end: str
-    stations: list[StationSelection] = Field(min_length=4, max_length=6)
+    stations: list[StationSelection] = Field(min_length=2, max_length=48)
     filterLow: float = Field(default=0.5, ge=0.05, le=20)
     filterHigh: float = Field(default=10.0, ge=0.2, le=40)
 
 
 class MonitorLocateRequest(BaseModel):
     """Experimental automatic location from unconfirmed network picks."""
-    picks: list[PickInput] = Field(min_length=4, max_length=80)
+    # Two stations with P on both and at least one S are enough for the
+    # explicitly low-confidence, fixed-depth preliminary solution.
+    picks: list[PickInput] = Field(min_length=3, max_length=120)
     model: str = "iasp91"
 
 
@@ -109,6 +111,32 @@ def parse_utc(value: str) -> datetime:
         return dt.astimezone(timezone.utc)
     except Exception as exc:
         raise HTTPException(400, f"Fecha UTC no válida: {value}") from exc
+
+
+def _predict_s_arrival_epoch(taup_model, origin_epoch: float, source_depth_km: float,
+                             source_latitude: float, source_longitude: float,
+                             station_latitude: float, station_longitude: float) -> float | None:
+    """Predict the first local/regional S arrival using the selected TauP model.
+
+    This is used only to window amplitudes/spectra when a station contributed a
+    P pick but its S detector did not produce a reliable observed pick. It is
+    explicitly not inserted into the event's observed phase-pick list.
+    """
+    try:
+        from obspy.geodetics import locations2degrees
+        distance_deg = locations2degrees(
+            float(source_latitude), float(source_longitude),
+            float(station_latitude), float(station_longitude),
+        )
+        arrivals = taup_model.get_travel_times(
+            source_depth_in_km=max(0.1, float(source_depth_km)),
+            distance_in_degree=float(distance_deg), phase_list=["S", "Sn", "Sg"],
+        )
+        valid = [float(arrival.time) for arrival in arrivals
+                 if math.isfinite(float(arrival.time)) and float(arrival.time) >= 0]
+        return float(origin_epoch) + min(valid) if valid else None
+    except Exception:
+        return None
 
 
 def iso_utc(value: Any) -> str:
@@ -829,8 +857,9 @@ def monitor_locate(payload: MonitorLocateRequest):
     unique_stations = {(p.network, p.station) for p in payload.picks}
     p_count = sum(1 for p in payload.picks if p.phase.upper() == "P")
     s_count = sum(1 for p in payload.picks if p.phase.upper() == "S")
-    if len(unique_stations) < 4 or p_count < 4 or s_count < 1:
-        raise HTTPException(400, "Se requieren al menos 4 estaciones con fase P distribuida y al menos 1 fase S para intentar la localización automática.")
+    required_p = 2 if len(unique_stations) == 2 else 3
+    if len(unique_stations) < 2 or p_count < required_p or s_count < 1:
+        raise HTTPException(400, "Se requieren fases P en las estaciones participantes y al menos una fase S compatible para asociación preliminar.")
     # Convert to internally accepted picks only for this experimental endpoint.
     # The source remains 'auto' and the response is explicitly marked unreviewed.
     internal_picks = []
@@ -846,30 +875,29 @@ def monitor_locate(payload: MonitorLocateRequest):
         "con modelo global IASP91/AK135. No es una localización oficial, no debe usarse para alertas "
         "y requiere revisión sismológica independiente."
     )
-    result["eligibleForReview"] = bool(
-        result.get("converged")
-        and result.get("conditionNumber") is not None
-        and result.get("conditionNumber") < 1e6
-        and not result.get("depthAtSearchBoundary")
-        and (
-            (
-                result.get("quality") == "Solución preliminar: revisar"
-                and result.get("usedStations", 0) >= 4
-                and result.get("rmsSeconds", 999) <= 2.5
-                and result.get("azimuthalGapDeg", 360) <= 270
-            )
-            or (
-                result.get("quality") == "Geometría/residuales relativamente favorables"
-                and result.get("usedStations", 0) >= 6
-                and result.get("rmsSeconds", 999) <= 1.0
-                and result.get("azimuthalGapDeg", 360) <= 180
-            )
+    if result.get("depthConstrained") and result.get("usedStations", 0) == 2:
+        result["eligibleForReview"] = bool(
+            result.get("converged") and result.get("conditionNumber") is not None
+            and result.get("conditionNumber") < 1e8 and result.get("rmsSeconds", 999) <= 3.5
         )
-    )
+    else:
+        result["eligibleForReview"] = bool(
+            result.get("converged") and result.get("conditionNumber") is not None
+            and result.get("conditionNumber") < 1e6 and not result.get("depthAtSearchBoundary")
+            and result.get("usedStations", 0) >= 3 and result.get("rmsSeconds", 999) <= 2.5
+            and result.get("azimuthalGapDeg", 360) <= 270
+        )
     return result
 
 
 def locate_solution(picks: list[PickInput], model_name: str):
+    """Locate with 3+ stations freely, or 2 stations with a fixed trial depth.
+
+    Two-station solutions require P at both stations and at least one S arrival.
+    Depth is fixed to 10 km because this geometry cannot robustly resolve all
+    four hypocentral unknowns. The result is low-confidence and intended only
+    to support a preliminary epicentre/distance and magnitude attempt.
+    """
     model_name = model_name.lower()
     if model_name not in {"iasp91", "ak135"}:
         raise HTTPException(400, "Modelo de velocidades no admitido. Usa iasp91 o ak135.")
@@ -891,9 +919,18 @@ def locate_solution(picks: list[PickInput], model_name: str):
         obs = parse_utc(p.time).timestamp()
         stations.append((p.latitude, p.longitude, p.elevation / 1000.0, p.network, p.station))
         observations.append((obs, phase, p.latitude, p.longitude, p.elevation / 1000.0, p.network, p.station, p.source))
+
     unique = {(x[5], x[6]) for x in observations}
-    if len(observations) < 4 or len(unique) < 3:
-        raise HTTPException(400, "Se necesitan al menos 4 llegadas P/S distribuidas en 3 estaciones para intentar la localización.")
+    two_station_mode = len(unique) == 2
+    minimum_observations = 3 if two_station_mode else 4
+    if len(unique) < 2 or len(observations) < minimum_observations:
+        raise HTTPException(400, f"Se necesitan al menos {minimum_observations} llegadas P/S distribuidas en 2 o más estaciones.")
+    station_phases: dict[tuple[str, str], set[str]] = {}
+    for row in observations:
+        station_phases.setdefault((row[5], row[6]), set()).add(row[1])
+    if two_station_mode and (any("P" not in phases for phases in station_phases.values())
+                             or not any("S" in phases for phases in station_phases.values())):
+        raise HTTPException(400, "Con dos estaciones se requiere una fase P en ambas y al menos una fase S compatible.")
 
     try:
         from obspy.geodetics import gps2dist_azimuth, locations2degrees
@@ -903,9 +940,11 @@ def locate_solution(picks: list[PickInput], model_name: str):
         raise HTTPException(503, "Faltan dependencias de cálculo sismológico en el servidor. Revisa la compilación y las dependencias del despliegue.") from exc
 
     taup = TauPyModel(model=model_name)
-    lat0 = float(np.mean([s[0] for s in stations]))
-    lon0 = float(np.mean([s[1] for s in stations]))
-    depth0 = 30.0
+    station_positions = {(s[3], s[4]): (s[0], s[1], s[2]) for s in stations}
+    lat0 = float(np.mean([v[0] for v in station_positions.values()]))
+    lon0 = float(np.mean([v[1] for v in station_positions.values()]))
+    fixed_depth_km = 10.0 if two_station_mode else None
+    depth0 = fixed_depth_km if two_station_mode else 30.0
 
     def travel(lat: float, lon: float, depth: float, stlat: float, stlon: float, phase: str):
         dist = locations2degrees(lat, lon, stlat, stlon)
@@ -926,45 +965,55 @@ def locate_solution(picks: list[PickInput], model_name: str):
     t00 = float(np.median(origin_guesses))
     obs_min = min(o[0] for o in observations)
 
-    st_lats = [s[0] for s in stations]
-    st_lons = [s[1] for s in stations]
+    st_lats = [v[0] for v in station_positions.values()]
+    st_lons = [v[1] for v in station_positions.values()]
     lat_bounds = (max(-75.0, min(st_lats) - 8.0), min(-5.0, max(st_lats) + 8.0))
     lon_bounds = (max(-100.0, min(st_lons) - 10.0), min(-55.0, max(st_lons) + 10.0))
     if lat_bounds[0] >= lat_bounds[1] or lon_bounds[0] >= lon_bounds[1]:
         raise HTTPException(422, "La geometría de estaciones no permite definir límites de búsqueda.")
 
-    # Optimize a relative origin-time offset, not a Unix timestamp (~1.8e9 s).
-    # This avoids finite-difference precision problems in the Jacobian.
     origin_reference = obs_min
-    lower = [lat_bounds[0], lon_bounds[0], 0.1, -1800.0]
-    upper = [lat_bounds[1], lon_bounds[1], 700.0, -0.01]
     origin_offset0 = t00 - origin_reference
-    x0 = [min(max(lat0, lower[0] + 0.01), upper[0] - 0.01),
-          min(max(lon0, lower[1] + 0.01), upper[1] - 0.01),
-          depth0, min(max(origin_offset0, lower[3] + 0.01), upper[3] - 0.01)]
+    if two_station_mode:
+        lower = [lat_bounds[0], lon_bounds[0], -1800.0]
+        upper = [lat_bounds[1], lon_bounds[1], -0.01]
+        x0 = [min(max(lat0, lower[0] + 0.01), upper[0] - 0.01),
+              min(max(lon0, lower[1] + 0.01), upper[1] - 0.01),
+              min(max(origin_offset0, lower[2] + 0.01), upper[2] - 0.01)]
+        parameter_scales = np.asarray([1.0, 1.0, 30.0])
+
+        def unpack(x):
+            return float(x[0]), float(x[1]), float(fixed_depth_km), float(x[2])
+    else:
+        lower = [lat_bounds[0], lon_bounds[0], 0.1, -1800.0]
+        upper = [lat_bounds[1], lon_bounds[1], 700.0, -0.01]
+        x0 = [min(max(lat0, lower[0] + 0.01), upper[0] - 0.01),
+              min(max(lon0, lower[1] + 0.01), upper[1] - 0.01),
+              depth0, min(max(origin_offset0, lower[3] + 0.01), upper[3] - 0.01)]
+        parameter_scales = np.asarray([1.0, 1.0, 40.0, 30.0])
+
+        def unpack(x):
+            return float(x[0]), float(x[1]), float(x[2]), float(x[3])
 
     def residuals(x):
-        lat, lon, depth, origin_offset = x
+        lat, lon, depth, origin_offset = unpack(x)
         origin = origin_reference + origin_offset
         res = []
         for obs, phase, stlat, stlon, *_ in observations:
             tt = travel(lat, lon, depth, stlat, stlon, phase)
-            if tt is None:
-                res.append(100.0)
-            else:
-                res.append(obs - (origin + tt))
+            res.append(100.0 if tt is None else obs - (origin + tt))
         return np.asarray(res, dtype=float)
 
     try:
         fit = least_squares(
             residuals, np.asarray(x0), bounds=(np.asarray(lower), np.asarray(upper)),
-            loss="soft_l1", f_scale=1.5, max_nfev=300, x_scale=[1.0, 1.0, 40.0, 30.0],
-            diff_step=1e-4,
+            loss="soft_l1", f_scale=1.5, max_nfev=360,
+            x_scale=parameter_scales, diff_step=1e-4,
         )
     except Exception as exc:
         raise HTTPException(422, f"Falló la inversión hipocentral: {exc}") from exc
 
-    lat, lon, depth, origin_offset = [float(v) for v in fit.x]
+    lat, lon, depth, origin_offset = unpack(fit.x)
     origin = origin_reference + origin_offset
     resids = residuals(fit.x)
     rms = float(np.sqrt(np.mean(np.square(resids))))
@@ -987,31 +1036,31 @@ def locate_solution(picks: list[PickInput], model_name: str):
     phase_p_count = sum(1 for row in observations if row[1] == "P")
     phase_s_count = sum(1 for row in observations if row[1] == "S")
 
-    # Estimate numerical conditioning on scaled parameters before quality grading.
-    # Raw latitude/longitude/depth/time columns have very different units.
     condition_number = None
-    column_norms = np.zeros(4, dtype=float)
+    column_norms = np.zeros(fit.jac.shape[1], dtype=float)
     try:
-        parameter_scales = np.asarray([1.0, 1.0, 40.0, 30.0])
         column_norms = np.linalg.norm(fit.jac, axis=0)
         if np.all(column_norms > 0):
             singular = np.linalg.svd(fit.jac * parameter_scales, compute_uv=False)
-            if len(singular) >= 4 and singular[-1] > 0:
+            if len(singular) == fit.jac.shape[1] and singular[-1] > 0:
                 condition_number = float(singular[0] / singular[-1])
     except Exception:
         condition_number = None
 
-    well_conditioned = condition_number is not None and condition_number < 1e6
+    condition_limit = 1e8 if two_station_mode else 1e6
+    well_conditioned = condition_number is not None and condition_number < condition_limit
     if not fit.success:
-        quality = "Inversión sin convergencia: no aceptar sin revisión"
+        quality = "Inversión sin convergencia: revisar llegadas"
     elif not well_conditioned:
-        quality = "Solución mal condicionada: ubicación/profundidad inestables"
+        quality = "Solución mal condicionada: ubicación inestable"
+    elif two_station_mode:
+        quality = "Solución bilateral preliminar · profundidad fijada a 10 km · baja confianza"
     elif len(unique) >= 6 and phase_p_count > 0 and phase_s_count > 0 and rms <= 1.0 and gap <= 180:
         quality = "Geometría/residuales relativamente favorables"
-    elif len(unique) >= 4 and phase_p_count > 0 and phase_s_count > 0 and rms <= 2.5 and gap <= 270:
+    elif len(unique) >= 3 and phase_p_count > 0 and phase_s_count > 0 and rms <= 2.5 and gap <= 270:
         quality = "Solución preliminar: revisar"
     else:
-        quality = "Solución débil: requiere más estaciones, ambas fases o mejor cobertura"
+        quality = "Solución débil: requiere más estaciones o mejor cobertura"
 
     residual_rows = []
     for (obs, phase, stlat, stlon, elevation_km, net, sta, source), res in zip(observations, resids):
@@ -1024,25 +1073,24 @@ def locate_solution(picks: list[PickInput], model_name: str):
 
     uncertainty = None
     try:
-        # Do not report misleading uncertainties for a rank-deficient or poorly conditioned solution.
-        if len(column_norms) == 4 and np.all(column_norms > 0) and condition_number is not None and condition_number < 1e6:
-            dof = max(1, len(resids) - 4)
+        n_params = fit.jac.shape[1]
+        dof = max(1, len(resids) - n_params)
+        if (len(column_norms) == n_params and np.all(column_norms > 0)
+                and condition_number is not None and condition_number < condition_limit):
             variance = float(np.sum(np.square(resids)) / dof)
-            if variance <= 1e-10:
-                raise ValueError("Residual variance too small for a meaningful formal uncertainty estimate")
-            cov = np.linalg.inv(fit.jac.T @ fit.jac) * variance
-            lat_sigma = math.sqrt(max(cov[0, 0], 0))
-            lon_sigma = math.sqrt(max(cov[1, 1], 0))
-            depth_sigma = math.sqrt(max(cov[2, 2], 0))
-            origin_sigma = math.sqrt(max(cov[3, 3], 0))
-            horizontal_km = math.hypot(lat_sigma * 111.32, lon_sigma * 111.32 * math.cos(math.radians(lat)))
-            uncertainty = {
-                "latitudeDeg": round(float(lat_sigma), 4),
-                "longitudeDeg": round(float(lon_sigma), 4),
-                "depthKm": round(float(depth_sigma), 2),
-                "originSeconds": round(float(origin_sigma), 2),
-                "horizontalKm": round(float(horizontal_km), 1),
-            }
+            if variance > 1e-10:
+                cov = np.linalg.inv(fit.jac.T @ fit.jac) * variance
+                lat_sigma = math.sqrt(max(cov[0, 0], 0))
+                lon_sigma = math.sqrt(max(cov[1, 1], 0))
+                origin_sigma = math.sqrt(max(cov[-1, -1], 0))
+                horizontal_km = math.hypot(lat_sigma * 111.32, lon_sigma * 111.32 * math.cos(math.radians(lat)))
+                uncertainty = {
+                    "latitudeDeg": round(float(lat_sigma), 4),
+                    "longitudeDeg": round(float(lon_sigma), 4),
+                    "depthKm": None if two_station_mode else round(math.sqrt(max(cov[2, 2], 0)), 2),
+                    "originSeconds": round(float(origin_sigma), 2),
+                    "horizontalKm": round(float(horizontal_km), 1),
+                }
     except Exception:
         uncertainty = None
 
@@ -1050,6 +1098,8 @@ def locate_solution(picks: list[PickInput], model_name: str):
         "latitude": round(lat, 4),
         "longitude": round(lon, 4),
         "depthKm": round(depth, 1),
+        "depthConstrained": two_station_mode,
+        "depthConstraintKm": 10.0 if two_station_mode else None,
         "originTime": datetime.fromtimestamp(origin, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
         "rmsSeconds": round(rms, 3),
         "azimuthalGapDeg": round(float(gap), 1),
@@ -1061,12 +1111,13 @@ def locate_solution(picks: list[PickInput], model_name: str):
         "picksS": phase_s_count,
         "stationGeometry": station_geometry,
         "conditionNumber": round(condition_number, 2) if condition_number is not None and math.isfinite(condition_number) else None,
-        "depthAtSearchBoundary": bool(depth <= 0.5 or depth >= 699.5),
+        "depthAtSearchBoundary": False if two_station_mode else bool(depth <= 0.5 or depth >= 699.5),
         "uncertainty": uncertainty,
         "residuals": residual_rows,
         "converged": bool(fit.success),
         "message": str(fit.message),
-        "warning": "Solución experimental basada en IASP91/AK135 y picks confirmados por el usuario. Revisa especialmente residuales >2 s, cobertura azimutal, estabilidad de profundidad e incertidumbre. No equivale a una localización oficial del CSN.",
+        "warning": ("Solución bilateral experimental: dos estaciones con P y S; profundidad fijada a 10 km para obtener un epicentro y distancia preliminares. Incertidumbre elevada; no es una localización oficial. " if two_station_mode else "") +
+                   "Solución basada en IASP91/AK135. Revisa residuales, cobertura azimutal, estabilidad e incertidumbre; no equivale a una localización oficial del CSN.",
     }
 
 
@@ -1084,22 +1135,23 @@ SEEDLINK_PORT = int(os.getenv("SEEDLINK_PORT", "18000"))
 SEEDLINK_ENABLED = os.getenv("SEEDLINK_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
 MONITOR_INDEX_URL = "https://eew.csn.uchile.cl/seedlink/"
 AUTO_REGION = {
-    "minlatitude": float(os.getenv("AUTO_MIN_LAT", "-57")),
-    "maxlatitude": float(os.getenv("AUTO_MAX_LAT", "-17")),
-    "minlongitude": float(os.getenv("AUTO_MIN_LON", "-80")),
-    "maxlongitude": float(os.getenv("AUTO_MAX_LON", "-66")),
+    "minlatitude": float(os.getenv("AUTO_MIN_LAT", "-60")),
+    "maxlatitude": float(os.getenv("AUTO_MAX_LAT", "-15")),
+    "minlongitude": float(os.getenv("AUTO_MIN_LON", "-115")),
+    "maxlongitude": float(os.getenv("AUTO_MAX_LON", "-65")),
 }
-MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "28"))
-MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "12"))
+MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "64"))
+MAX_EVENT_STATIONS = int(os.getenv("MAX_EVENT_STATIONS", "64"))
+MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "48"))
 FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
 FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "70"))
 FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "18"))
 
 DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
-    "region": {"minlatitude": -57.0, "maxlatitude": -17.0, "minlongitude": -80.0, "maxlongitude": -66.0},
+    "region": {"minlatitude": -60.0, "maxlatitude": -15.0, "minlongitude": -115.0, "maxlongitude": -65.0},
     "seedlinkEnabled": SEEDLINK_ENABLED,
-    "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 28),
-    "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 12),
+    "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 64),
+    "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 48),
     "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
     "fdsnWindowSeconds": FDSN_WINDOW_SECONDS,
     "fdsnDelaySeconds": FDSN_DATA_DELAY_SECONDS,
@@ -1134,7 +1186,7 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("Los límites geográficos no forman una región válida.")
 
     integer_ranges = {
-        "maxSeedLinkStations": (4, 28), "maxFdsnStations": (4, 12),
+        "maxSeedLinkStations": (2, 64), "maxFdsnStations": (2, 48),
         "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 180),
         "fdsnDelaySeconds": (5, 45), "associationWindowSeconds": (90, 210),
     }
@@ -1304,7 +1356,7 @@ DISCOVERY_CACHE_SECONDS = int(os.getenv("DISCOVERY_CACHE_SECONDS", "900"))
 def _parse_station_text_inventory(text: str) -> dict[tuple[str, str], dict[str, Any]]:
     """Parse the compact FDSN Station text format (channel level)."""
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
-    family_rank = {"HH": 0, "BH": 1, "HN": 2}
+    family_rank = {"HH": 0, "BH": 1, "HN": 2, "EH": 3, "LH": 4}
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -1342,9 +1394,9 @@ def _parse_station_text_inventory(text: str) -> dict[tuple[str, str], dict[str, 
         groups = item.pop("_groups")
         for family in sorted(groups, key=lambda f: family_rank[f]):
             channels = groups[family]
-            # Choose a single location code, then retain the vertical and one
-            # horizontal component. This is enough for a light P/S detector and
-            # keeps the FDSN request/SeedLink subscription set small.
+            # Choose one location code and retain every available orthogonal
+            # component. The vertical drives P picking; both horizontals improve
+            # S picking, Wood-Anderson amplitudes and spectral magnitude coverage.
             by_location: dict[str, list[dict[str, Any]]] = {}
             for ch in channels:
                 by_location.setdefault(ch["location"], []).append(ch)
@@ -1353,9 +1405,9 @@ def _parse_station_text_inventory(text: str) -> dict[tuple[str, str], dict[str, 
             for location, rows in location_sets:
                 by_component = {r["channel"][-1:].upper(): r for r in rows}
                 vertical = by_component.get("Z")
-                horizontal = next((by_component[c] for c in ("N", "E", "1", "2") if c in by_component), None)
-                if vertical and horizontal:
-                    selected = [vertical, horizontal]
+                horizontals = [by_component[c] for c in ("N", "E", "1", "2") if c in by_component]
+                if vertical and horizontals:
+                    selected = [vertical, *horizontals]
                     break
             if selected:
                 item.update({
@@ -1366,6 +1418,35 @@ def _parse_station_text_inventory(text: str) -> dict[tuple[str, str], dict[str, 
                 })
                 result[key] = item
                 break
+
+        # Some stations expose the vertical and horizontal components under
+        # different band codes (for example HHZ with BHN/BHE). If no complete
+        # same-family triplet exists, build one by location across families,
+        # preferring HH, then BH, HN, EH and LH while retaining all horizontals.
+        if key not in result:
+            mixed_rows = [row for family_rows in groups.values() for row in family_rows]
+            mixed_by_location: dict[str, list[dict[str, Any]]] = {}
+            for row in mixed_rows:
+                mixed_by_location.setdefault(row["location"], []).append(row)
+            for location, rows in sorted(mixed_by_location.items(), key=lambda pair: (pair[0] != "", pair[0])):
+                best_by_component: dict[str, dict[str, Any]] = {}
+                for row in sorted(rows, key=lambda item: (
+                    family_rank.get(item["channel"][:2].upper(), 99),
+                    -(float(item.get("sampleRate") or 0.0)),
+                )):
+                    component = row["channel"][-1:].upper()
+                    best_by_component.setdefault(component, row)
+                vertical = best_by_component.get("Z")
+                horizontals = [best_by_component[c] for c in ("N", "E", "1", "2") if c in best_by_component]
+                if vertical and horizontals:
+                    item.update({
+                        "channels": [vertical, *horizontals],
+                        "selector": "MIX",
+                        "status": "desconocido",
+                        "latencySeconds": None,
+                    })
+                    result[key] = item
+                    break
     return result
 
 
@@ -1399,7 +1480,7 @@ def _fetch_fdsn_station_text(region: dict[str, float] | None = None) -> dict[tup
     region = region or AUTO_REGION
     params = {
         "format": "text", "level": "channel", "network": "*",
-        "channel": "HH?,BH?,HN?",
+        "channel": "HH?,BH?,HN?,EH?,LH?",
         "minlatitude": region["minlatitude"], "maxlatitude": region["maxlatitude"],
         "minlongitude": region["minlongitude"], "maxlongitude": region["maxlongitude"],
         "includerestricted": "false",
@@ -1444,7 +1525,7 @@ def discover_live_stations(progress=None, region: dict[str, float] | None = None
                            excluded_stations: list[str] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Discover available CSN channels, merge recent SeedLink monitor status and cache by region."""
     region = region or AUTO_REGION
-    station_limit = max(4, min(28, int(station_limit or MAX_SEEDLINK_STATIONS)))
+    station_limit = max(2, min(64, int(station_limit or MAX_SEEDLINK_STATIONS)))
     excluded = {str(x).upper() for x in (excluded_stations or [])}
     cache_key = ":".join(f"{region[k]:.2f}" for k in ("minlatitude", "maxlatitude", "minlongitude", "maxlongitude"))
     now = time.time()
@@ -1485,7 +1566,7 @@ def discover_live_stations(progress=None, region: dict[str, float] | None = None
         # and currently silent are distinct states).
         matched = set(inventory).intersection(active)
         chosen = list(inventory.values())
-        status_page_ok = len(matched) >= 4
+        status_page_ok = len(matched) >= 2
         for row in chosen:
             latency = active.get((row["network"], row["station"]))
             row["latencySeconds"] = latency
@@ -1520,17 +1601,18 @@ def discover_live_stations(progress=None, region: dict[str, float] | None = None
 
 class _AutoNetworkAssociator:
     """Conservative multi-station association with asynchronous location and magnitude workers."""
-    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12, magnitude_callback=None,
+    def __init__(self, emit, min_stations: int = 2, max_stations: int = MAX_EVENT_STATIONS, magnitude_callback=None,
                  association_window_seconds: int = 180, maximum_rms_seconds: float = 2.5,
-                 maximum_gap_degrees: float = 270.0):
+                 maximum_gap_degrees: float = 270.0, magnitude_switch_threshold: float = 4.5):
         from collections import deque
         self.emit = emit
         self.magnitude_callback = magnitude_callback
-        self.min_stations = max(3, min(20, int(min_stations)))
-        self.max_stations = max(self.min_stations, min(28, int(max_stations)))
+        self.min_stations = max(2, min(20, int(min_stations)))
+        self.max_stations = max(self.min_stations, min(MAX_EVENT_STATIONS, int(max_stations)))
         self.association_window_seconds = max(90, min(210, int(association_window_seconds)))
         self.maximum_rms_seconds = max(0.8, min(4.0, float(maximum_rms_seconds)))
         self.maximum_gap_degrees = max(120.0, min(300.0, float(maximum_gap_degrees)))
+        self.magnitude_switch_threshold = max(3.5, min(6.5, float(magnitude_switch_threshold)))
         self.picks = deque(maxlen=500)
         self.attempted: set[str] = set()
         self.events: list[dict[str, Any]] = []
@@ -1556,7 +1638,7 @@ class _AutoNetworkAssociator:
             # the entire rolling buffer.
             best_cluster: list[dict[str, Any]] = []
             best_count = 0
-            for anchor in p_rows[-12:]:
+            for anchor in p_rows:
                 anchor_time = parse_utc(anchor["time"]).timestamp()
                 cluster_rows = [
                     p for p in p_rows
@@ -1590,7 +1672,7 @@ class _AutoNetworkAssociator:
         if len(unique_p_stations) < self.min_stations:
             return
 
-        for anchor in p_rows[:8]:
+        for anchor in p_rows:
             anchor_t = parse_utc(anchor["time"]).timestamp()
             cluster = [p for p in recent if anchor_t - 8 <= parse_utc(p["time"]).timestamp() <= anchor_t + self.association_window_seconds]
             by_station: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
@@ -1635,7 +1717,8 @@ class _AutoNetworkAssociator:
             unique_stations = set(station_rows)
             p_count = sum(1 for p in selected if p["phase"] == "P")
             s_count = sum(1 for p in selected if p["phase"] == "S")
-            if len(unique_stations) < self.min_stations or p_count < self.min_stations or s_count < 1:
+            required_s = 1
+            if len(unique_stations) < self.min_stations or p_count < self.min_stations or s_count < required_s:
                 continue
             signature = "|".join(sorted(
                 f"{p['network']}.{p['station']}.{p['phase']}.{p['time']}" for p in selected
@@ -1670,14 +1753,34 @@ class _AutoNetworkAssociator:
                            "stations": station_count, "picks": len(selected)})
                 return
             condition = solution.get("conditionNumber")
-            accepted = bool(
-                solution.get("converged")
-                and condition is not None and condition < 1e6
-                and not solution.get("depthAtSearchBoundary")
-                and solution.get("rmsSeconds", 999) <= self.maximum_rms_seconds
-                and solution.get("azimuthalGapDeg", 360) <= self.maximum_gap_degrees
-                and self.min_stations <= solution.get("usedStations", 0) <= self.max_stations
-            )
+            two_station_preliminary = bool(solution.get("depthConstrained") and solution.get("usedStations") == 2)
+            # A bilateral solution has a fixed trial depth and is explicitly low-confidence.
+            # Do not apply the normal azimuthal-gap rejection to a two-station pair:
+            # its gap is intrinsically poorly constrained, but the amplitudes can still
+            # provide a useful preliminary ML when response-corrected records exist.
+            # Two stations cannot resolve an unconstrained depth and often produce a
+            # high Jacobian condition number. We still retain a converged bilateral
+            # solution for a *preliminary magnitude attempt* when timing residuals
+            # are bounded and coordinates are finite. The UI labels it low-confidence;
+            # it is never promoted to a robust hypocentre or official event.
+            if two_station_preliminary:
+                quality_ok = bool(
+                    solution.get("converged")
+                    and math.isfinite(float(solution.get("latitude", math.nan)))
+                    and math.isfinite(float(solution.get("longitude", math.nan)))
+                    and -60.0 <= float(solution.get("latitude", 999)) <= -15.0
+                    and -115.0 <= float(solution.get("longitude", 999)) <= -65.0
+                    and float(solution.get("rmsSeconds", 999)) <= max(self.maximum_rms_seconds, 4.5)
+                )
+            else:
+                quality_ok = bool(
+                    solution.get("converged")
+                    and condition is not None and condition < 1e6
+                    and not solution.get("depthAtSearchBoundary")
+                    and solution.get("rmsSeconds", 999) <= self.maximum_rms_seconds
+                    and solution.get("azimuthalGapDeg", 360) <= self.maximum_gap_degrees
+                )
+            accepted = bool(quality_ok and self.min_stations <= solution.get("usedStations", 0) <= self.max_stations)
             if not accepted:
                 self.emit({"type": "association", "status": "debil",
                            "message": "Las llegadas todavía no producen una solución con calidad suficiente.",
@@ -1712,7 +1815,7 @@ class _AutoNetworkAssociator:
                 event = {
                     "id": f"SC-{int(origin_ts)}-{lat:+.2f}-{lon:+.2f}",
                     "detectedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    "status": "preliminar",
+                    "status": "preliminar_baja_confianza" if solution.get("depthConstrained") else "preliminar",
                     "stationCount": solution.get("usedStations", station_count),
                     "pickCount": solution.get("usedPicks", len(selected)),
                     "minimumStations": self.min_stations,
@@ -1720,12 +1823,13 @@ class _AutoNetworkAssociator:
                     "solution": solution,
                     "picks": selected,
                     "magnitude": {
-                        "status": "processing", "threshold": self.settings["magnitudeSwitchThreshold"],
+                        "status": "processing", "threshold": self.magnitude_switch_threshold,
                         "branch": "por determinar", "ML": None, "Mw": None, "Mww": None,
                         "preferred": None,
                         "message": "Calculando amplitudes Wood–Anderson y evaluando el método espectral.",
                     },
-                    "reviewStatus": "Automático experimental; requiere revisión sismológica.",
+                    "reviewStatus": ("Solución bilateral de muy baja confianza; profundidad fijada a 10 km. La magnitud es un cálculo separado y también preliminar." if solution.get("depthConstrained") else "Automático experimental; requiere revisión sismológica."),
+                    "magnitudeEligibility": "preliminary_two_station" if solution.get("depthConstrained") else "network_solution",
                 }
                 if duplicate_index is not None:
                     previous = self.events[duplicate_index]
@@ -1758,11 +1862,11 @@ class _AutoNetworkAssociator:
 
 class _AutomaticMonitorWorker:
     """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
-    def __init__(self, out_queue: queue.Queue, min_stations: int = 4, max_stations: int = 12,
+    def __init__(self, out_queue: queue.Queue, min_stations: int = 2, max_stations: int = MAX_EVENT_STATIONS,
                  settings: dict[str, Any] | None = None):
         self.out_queue = out_queue
-        self.min_stations = max(3, min(20, int(min_stations)))
-        self.max_stations = max(self.min_stations, min(28, int(max_stations)))
+        self.min_stations = max(2, min(20, int(min_stations)))
+        self.max_stations = max(self.min_stations, min(MAX_EVENT_STATIONS, int(max_stations)))
         self.settings = normalize_monitor_settings(settings)
         self.excluded_stations = set(self.settings["excludedStations"])
         self.region = dict(self.settings["region"])
@@ -1782,12 +1886,16 @@ class _AutomaticMonitorWorker:
         self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
         self.pick_signatures: set[str] = set()
         self._warned_processing_keys: set[tuple[str, str, str, str]] = set()
+        self.response_inventory_cache: dict[tuple[str, str], Any] = {}
+        self.response_inventory_cache_expiry: dict[tuple[str, str], float] = {}
+        self.response_inventory_lock = threading.RLock()
         self.associator = _AutoNetworkAssociator(
             self.emit, self.min_stations, self.max_stations,
             magnitude_callback=self._start_event_magnitude,
             association_window_seconds=self.settings["associationWindowSeconds"],
             maximum_rms_seconds=self.settings["maximumRmsSeconds"],
             maximum_gap_degrees=self.settings["maximumAzimuthalGapDegrees"],
+            magnitude_switch_threshold=self.settings["magnitudeSwitchThreshold"],
         )
         self.mode = ""
 
@@ -1847,8 +1955,8 @@ class _AutomaticMonitorWorker:
             return
         if self.stop_event.is_set():
             return
-        if not self.stations:
-            self.emit({"type": "error", "message": "No se encontraron estaciones con canales verticales y horizontales en la región configurada."})
+        if len(self.stations) < 2:
+            self.emit({"type": "error", "message": "Se necesitan al menos dos estaciones con canales verticales y horizontales en la región configurada."})
             return
         station_payload = [{
             "network": s["network"], "station": s["station"],
@@ -1858,7 +1966,11 @@ class _AutomaticMonitorWorker:
             "latencySeconds": s["latencySeconds"],
         } for s in self.stations]
         self.station_map = {(s["network"], s["station"]): s for s in self.stations}
-        self.emit({"type": "stations", "stations": station_payload, "meta": meta})
+        # The calculation maximum is automatic: use every station discovered for this session,
+        # capped only by the server resource ceiling. It is not a user-selected station count.
+        self.max_stations = max(self.min_stations, min(MAX_EVENT_STATIONS, len(self.stations)))
+        self.associator.max_stations = self.max_stations
+        self.emit({"type": "stations", "stations": station_payload, "meta": {**meta, "automaticEventStationMaximum": self.max_stations}})
 
         if self.settings["seedlinkEnabled"]:
             try:
@@ -1910,8 +2022,8 @@ class _AutomaticMonitorWorker:
                     self.emit({"type": "status", "status": "subscribing", "message": f"Suscribiendo estaciones al flujo SeedLink: {selected}/{len(self.stations)}…"})
             except Exception as exc:
                 failures.append(f"{station['network']}.{station['station']}: {str(exc)[:70]}")
-        if selected < 4:
-            raise RuntimeError(f"SeedLink no aceptó suficientes suscripciones ({selected}/{len(self.stations)}).")
+        if selected < 2:
+            raise RuntimeError(f"SeedLink no aceptó al menos dos suscripciones ({selected}/{len(self.stations)}).")
         if sock is not None:
             sock.settimeout(None)
         self.mode = "seedlink"
@@ -1960,6 +2072,35 @@ class _AutomaticMonitorWorker:
     def _magnitude_worker(self, event_id: str, event: dict[str, Any]):
         current = event
         try:
+            # Wait until the predicted S-wave amplitude windows have had time
+            # to enter the rolling buffers. Association can finish as soon as
+            # the first S pick appears, while more distant event stations may
+            # receive S later. Bound the wait to protect session resources.
+            try:
+                from obspy.taup import TauPyModel
+                solution = current.get("solution") or {}
+                origin_ts = parse_utc(solution.get("originTime")).timestamp()
+                depth_km = float(solution.get("depthKm", 10.0))
+                taup = TauPyModel("iasp91")
+                expected_s_ends = []
+                for pick in current.get("picks", []):
+                    if str(pick.get("phase", "")).upper() != "P":
+                        continue
+                    meta = self.station_map.get((str(pick.get("network", "")), str(pick.get("station", ""))))
+                    if not meta:
+                        continue
+                    predicted_s = _predict_s_arrival_epoch(
+                        taup, origin_ts, depth_km, float(solution["latitude"]), float(solution["longitude"]),
+                        float(meta["latitude"]), float(meta["longitude"]),
+                    )
+                    if predicted_s is not None:
+                        expected_s_ends.append(predicted_s + 16.5)
+                ready_epoch = max(expected_s_ends) if expected_s_ends else time.time() + 18.0
+                wait_seconds = max(0.0, min(90.0, ready_epoch - time.time()))
+            except Exception:
+                wait_seconds = 18.0
+            if self.stop_event.wait(wait_seconds):
+                return
             while not self.stop_event.is_set():
                 self._calculate_event_magnitude(current)
                 with self.magnitude_lock:
@@ -2042,230 +2183,407 @@ class _AutomaticMonitorWorker:
             self._schedule_mww_retry(event, updated, attempt + 1)
 
     def _calculate_event_magnitude(self, event: dict[str, Any]):
-        """Calculate ML, use published CSN Mww when matched, and keep Brune Mw distinct."""
+        """Estimate ML/Mw from recent response-corrected buffers, retaining station diagnostics."""
         event_id = event["id"]
         try:
             from obspy import Trace, read_inventory, UTCDateTime
             from obspy.geodetics import gps2dist_azimuth
+            from obspy.taup import TauPyModel
+            from magnitude import wood_anderson_measurement
 
             solution = event.get("solution") or {}
             event_lat = float(solution["latitude"])
             event_lon = float(solution["longitude"])
-            depth_km = float(solution.get("depthKm", 0.0))
+            depth_km = float(solution.get("depthKm", 10.0))
+            origin_epoch = parse_utc(solution.get("originTime", "")).timestamp()
+            taup_for_s_windows = TauPyModel("iasp91")
             picks_by_station: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
             for pick in event.get("picks", []):
-                key = (str(pick.get("network", "")), str(pick.get("station", "")))
+                station_key = (str(pick.get("network", "")), str(pick.get("station", "")))
                 phase = str(pick.get("phase", "")).upper()
                 if phase in {"P", "S"}:
-                    current = picks_by_station.setdefault(key, {})
-                    if phase not in current:
+                    current = picks_by_station.setdefault(station_key, {})
+                    if phase not in current or float(pick.get("score", 0) or 0) > float(current[phase].get("score", 0) or 0):
                         current[phase] = pick
 
+            # Snapshot the traces at the event origin. Keep both horizontal
+            # components; local magnitude is measured on horizontal Wood-Anderson
+            # seismograms, while vertical traces are retained for diagnostics only.
+            station_snapshots: dict[tuple[str, str], list[tuple[tuple[str, str, str, str], dict[str, Any]]]] = {}
+            with self.buffer_lock:
+                for station_key in picks_by_station:
+                    items = []
+                    for key, buf in self.buffers.items():
+                        component = key[3][-1:].upper()
+                        if key[0:2] != station_key or component not in {"Z", "N", "E", "1", "2"}:
+                            continue
+                        items.append((key, {"data": np.asarray(buf["data"], dtype=np.float64).copy(),
+                                            "start": buf["start"], "sr": float(buf["sr"])}))
+                    station_snapshots[station_key] = items
+
             ml_rows: list[dict[str, Any]] = []
-            # Retain response-corrected traces for a possible Brune pass. The
-            # expensive spectral fit is deferred until ML selects the Mw branch.
             brune_candidates: list[dict[str, Any]] = []
             brune_rows: list[dict[str, Any]] = []
             station_results: list[dict[str, Any]] = []
+            missing_channels: dict[tuple[str, str], list[tuple[str, str, str, str]]] = {}
+            event_times: list[float] = []
+            for phases in picks_by_station.values():
+                for row in phases.values():
+                    if row.get("time"):
+                        event_times.append(parse_utc(row["time"]).timestamp())
+
+            # Reuse instrument responses during a monitor session. Response
+            # epochs are stable compared with event processing; every trace is
+            # still selected by channel and event time before deconvolution.
+            now_epoch = time.time()
+            response_inventories: dict[tuple[str, str], Any] = {}
+            cache_misses: dict[tuple[str, str], list[tuple[str, str, str, str]]] = {}
+            with self.response_inventory_lock:
+                for station_key, snapshots in station_snapshots.items():
+                    cached = self.response_inventory_cache.get(station_key)
+                    expiry = self.response_inventory_cache_expiry.get(station_key, 0)
+                    if cached is not None and expiry > now_epoch:
+                        response_inventories[station_key] = cached
+                    else:
+                        cache_misses[station_key] = [key for key, _ in snapshots]
+
+            # One FDSN Station bulk POST for all missing event channels. This is
+            # substantially faster and more reliable than serial requests per station.
+            if cache_misses:
+                start_ts = min(event_times) - 25.0 if event_times else now_epoch - 30.0
+                end_ts = max(event_times) + 30.0 if event_times else now_epoch
+                start_iso = datetime.fromtimestamp(start_ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                end_iso = datetime.fromtimestamp(end_ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                bulk_lines = []
+                for station_key, keys in cache_misses.items():
+                    for key in keys:
+                        loc = key[2] if key[2] else "--"
+                        bulk_lines.append(f"{key[0]} {key[1]} {loc} {key[3]} {start_iso} {end_iso}")
+                try:
+                    response = HTTP.post(
+                        STATION_URL,
+                        params={"format": "xml", "level": "response", "includerestricted": "false"},
+                        data="\n".join(bulk_lines),
+                        headers={"Content-Type": "text/plain"},
+                        timeout=(5, 35),
+                    )
+                    if response.status_code >= 400 or not response.content:
+                        raise RuntimeError(f"StationXML bulk HTTP {response.status_code}: {response.text[:180]}")
+                    bulk_inventory = read_inventory(io.BytesIO(response.content), format="STATIONXML")
+                    with self.response_inventory_lock:
+                        for station_key in cache_misses:
+                            station_inventory = bulk_inventory.select(network=station_key[0], station=station_key[1])
+                            if station_inventory and any(ch.response is not None for net in station_inventory for sta in net for ch in sta):
+                                self.response_inventory_cache[station_key] = station_inventory
+                                self.response_inventory_cache_expiry[station_key] = time.time() + 6 * 3600
+                                response_inventories[station_key] = station_inventory
+                except Exception as bulk_exc:
+                    # Compatibility fallback for Station services that do not
+                    # accept bulk POST. Run station requests concurrently, not serially.
+                    def fetch_one(station_key, keys):
+                        channel_codes = sorted({key[3] for key in keys})
+                        locations = sorted({key[2] if key[2] else "--" for key in keys})
+                        params = {
+                            "format": "xml", "level": "response", "network": station_key[0],
+                            "station": station_key[1], "location": ",".join(locations),
+                            "channel": ",".join(channel_codes), "starttime": start_iso,
+                            "endtime": end_iso, "includerestricted": "false",
+                        }
+                        r = HTTP.get(STATION_URL, params=params, timeout=(4, 18))
+                        if r.status_code >= 400 or not r.content:
+                            raise RuntimeError(f"StationXML HTTP {r.status_code}: {r.text[:120]}")
+                        return station_key, read_inventory(io.BytesIO(r.content), format="STATIONXML")
+                    with ThreadPoolExecutor(max_workers=8) as pool:
+                        future_map = {pool.submit(fetch_one, key, keys): key for key, keys in cache_misses.items()}
+                        for future in as_completed(future_map):
+                            try:
+                                station_key, station_inventory = future.result(timeout=22)
+                                if station_inventory and any(ch.response is not None for net in station_inventory for sta in net for ch in sta):
+                                    with self.response_inventory_lock:
+                                        self.response_inventory_cache[station_key] = station_inventory
+                                        self.response_inventory_cache_expiry[station_key] = time.time() + 6 * 3600
+                                    response_inventories[station_key] = station_inventory
+                            except Exception:
+                                # The station-level reason is attached below.
+                                pass
+
             for station_key, phases in picks_by_station.items():
                 if self.stop_event.is_set():
                     break
-                if "P" not in phases:
-                    continue
                 meta = self.station_map.get(station_key)
                 if not meta:
+                    station_results.append({"network": station_key[0], "station": station_key[1],
+                                            "status": "station_metadata_missing", "channelsAvailable": 0,
+                                            "message": "La estación no está presente en el inventario de esta sesión."})
                     continue
-                with self.buffer_lock:
-                    snapshots = []
-                    for key, buf in self.buffers.items():
-                        if key[0:2] != station_key or key[3][-1:].upper() not in {"N", "E", "1", "2"}:
-                            continue
-                        snapshots.append((key, {
-                            "data": np.asarray(buf["data"], dtype=np.float64).copy(),
-                            "start": buf["start"], "sr": float(buf["sr"]),
-                        }))
+                snapshots = station_snapshots.get(station_key, [])
                 if not snapshots:
+                    station_results.append({"network": station_key[0], "station": station_key[1],
+                                            "status": "no_waveform_buffer", "channelsAvailable": 0,
+                                            "message": "No hay señales recientes conservadas para esta estación."})
+                    continue
+                if "P" not in phases:
+                    station_results.append({"network": station_key[0], "station": station_key[1],
+                                            "status": "no_p_pick", "channelsAvailable": len(snapshots),
+                                            "message": "No hay llegada P asociada."})
+                    continue
+                station_inventory = response_inventories.get(station_key)
+                if station_inventory is None:
+                    station_results.append({"network": station_key[0], "station": station_key[1],
+                                            "status": "response_metadata_unavailable", "channelsAvailable": len(snapshots),
+                                            "message": "El CSN no entregó StationXML con respuesta para los canales detectados."})
                     continue
 
-                pick_times = [parse_utc(row["time"]).timestamp() for row in phases.values() if row.get("time")]
-                if not pick_times:
-                    continue
-                inv_start = datetime.fromtimestamp(min(pick_times) - 12, timezone.utc)
-                inv_end = datetime.fromtimestamp(max(pick_times) + 18, timezone.utc)
-                channel_codes = sorted({key[3] for key, _ in snapshots})
-                location_codes = sorted({key[2] or "--" for key, _ in snapshots})
-                params = {
-                    "format": "xml", "level": "response",
-                    "network": station_key[0], "station": station_key[1],
-                    "location": ",".join(location_codes),
-                    "channel": ",".join(channel_codes),
-                    "starttime": iso_utc(inv_start), "endtime": iso_utc(inv_end),
-                    "includerestricted": "false",
-                }
-                try:
-                    response = HTTP.get(STATION_URL, params=params, timeout=(5, 22))
-                    if response.status_code >= 400 or not response.content:
-                        continue
-                    inventory = read_inventory(io.BytesIO(response.content), format="STATIONXML")
-                except Exception:
-                    continue
+                p_time = parse_utc(phases["P"]["time"]).timestamp()
+                observed_s_time = parse_utc(phases["S"]["time"]).timestamp() if "S" in phases else None
 
-                phase_windows: list[tuple[float, float]] = []
-                if "P" in phases:
-                    pt = parse_utc(phases["P"]["time"]).timestamp()
-                    phase_windows.append((pt - 0.5, pt + 5.0))
-                if "S" in phases:
-                    st = parse_utc(phases["S"]["time"]).timestamp()
-                    phase_windows.append((st - 0.5, st + 10.0))
+                predicted_s_time = None
+                predicted_s_error = None
+                if observed_s_time is None:
+                    predicted_s_time = _predict_s_arrival_epoch(
+                        taup_for_s_windows, origin_epoch, depth_km, event_lat, event_lon,
+                        float(meta["latitude"]), float(meta["longitude"]),
+                    )
+                    if predicted_s_time is None:
+                        predicted_s_error = "TauP no entregó una llegada S para esta distancia."
+                s_time = observed_s_time if observed_s_time is not None else predicted_s_time
+                s_time_source = "observed" if observed_s_time is not None else ("predicted_iasp91" if predicted_s_time is not None else "unavailable")
+                phase_windows = [(p_time - 1.0, p_time + 8.0)]
+                if s_time is not None:
+                    phase_windows.append((s_time - 1.0, s_time + 16.0))
 
                 distance_m, _, _ = gps2dist_azimuth(
                     event_lat, event_lon, float(meta["latitude"]), float(meta["longitude"])
                 )
                 epicentral_km = float(distance_m) / 1000.0
                 hypocentral_km = math.hypot(epicentral_km, depth_km)
-                station_ml_amplitudes = []
+                station_ml_amplitudes: list[dict[str, Any]] = []
                 station_brune_candidates = []
+                response_ok = 0
+                response_failures: list[dict[str, str]] = []
+                component_amplitudes: list[dict[str, Any]] = []
+                horizontal_count = 0
+                vertical_count = 0
+
                 for key, buf in snapshots:
-                    sr = buf["sr"]
+                    sr = float(buf["sr"])
+                    component = key[3][-1:].upper()
+                    if component == "Z":
+                        vertical_count += 1
+                    else:
+                        horizontal_count += 1
                     if sr < 10 or len(buf["data"]) < int(sr * 12):
+                        response_failures.append({"channel": key[3], "reason": "Registro demasiado corto o frecuencia inferior a 10 Hz para Wood–Anderson."})
                         continue
                     tr = Trace(data=buf["data"], header={
                         "network": key[0], "station": key[1], "location": key[2],
                         "channel": key[3], "sampling_rate": sr, "starttime": buf["start"],
                     })
                     nyquist = sr / 2.0
-                    pre_filt = (max(0.02, min(0.05, nyquist * 0.02)),
-                                max(0.08, min(0.15, nyquist * 0.06)),
-                                min(12.0, nyquist * 0.65), min(18.0, nyquist * 0.85))
-                    if not (pre_filt[0] < pre_filt[1] < pre_filt[2] < pre_filt[3] < nyquist):
+                    f1 = max(0.005, min(0.04, nyquist * 0.006))
+                    f2 = max(f1 * 1.5, min(0.12, nyquist * 0.025))
+                    f3 = min(12.0, nyquist * 0.72)
+                    f4 = min(18.0, nyquist * 0.9)
+                    if not (f1 < f2 < f3 < f4 < nyquist):
+                        response_failures.append({"channel": key[3], "reason": "Nyquist insuficiente para deconvolución estable."})
                         continue
                     try:
+                        channel_inventory = station_inventory.select(
+                            network=key[0], station=key[1], location=key[2] or "", channel=key[3],
+                            time=UTCDateTime(p_time),
+                        )
+                        if not channel_inventory or not any(
+                            channel.response is not None for net in channel_inventory for sta in net for channel in sta
+                        ):
+                            raise RuntimeError("No existe respuesta instrumental para el canal/época de la señal.")
                         tr.detrend("demean")
                         tr.detrend("linear")
                         tr.taper(max_percentage=0.04, type="cosine")
                         tr.remove_response(
-                            inventory=inventory, output="DISP", pre_filt=pre_filt,
-                            water_level=60, taper=False,
+                            inventory=channel_inventory, output="DISP", pre_filt=(f1, f2, f3, f4),
+                            water_level=60, zero_mean=False, taper=False,
                         )
-                    except Exception:
+                    except Exception as exc:
+                        response_failures.append({"channel": key[3], "reason": str(exc)[:180]})
                         continue
-                    amp = wood_anderson_amplitude_mm(tr, phase_windows)
-                    if amp is not None:
-                        station_ml_amplitudes.append(float(amp))
-                    if "P" in phases and "S" in phases:
-                        st = parse_utc(phases["S"]["time"]).timestamp()
-                        pt = parse_utc(phases["P"]["time"]).timestamp()
-                        # Brune fits only need horizontals with an S pick and
-                        # a pre-event noise window. Store copies; fit only if
-                        # the final ML result selects the Mw branch.
+
+                    response_ok += 1
+                    # Standard local magnitude is measured on horizontal components.
+                    if component in {"N", "E", "1", "2"}:
+                        wa = wood_anderson_measurement(tr, phase_windows)
+                        if wa.get("amplitudeMm") is not None:
+                            station_ml_amplitudes.append({
+                                "amplitudeMm": float(wa["amplitudeMm"]), "channel": key[3],
+                                "windowAmplitudes": wa.get("windowAmplitudes", []),
+                                "measurement": wa.get("measurement"),
+                            })
+                            component_amplitudes.append({"channel": key[3], "amplitudeMm": round(float(wa["amplitudeMm"]), 6)})
+                        else:
+                            response_failures.append({"channel": key[3], "reason": wa.get("message", "No se obtuvo amplitud Wood–Anderson.")})
+
+                    if component in {"N", "E", "1", "2"} and s_time is not None:
+                        # For Brune the S window and preceding noise must both be present.
                         station_brune_candidates.append({
                             "trace": tr.copy(),
-                            "signalWindow": (st + 0.25, st + 12.25),
-                            "noiseWindow": (pt - 12.0, pt - 2.0),
+                            "signalWindow": (s_time + 0.25, s_time + 12.25),
+                            # Use a true pre-event noise window, independent of S-P
+                            # separation. The former min(P-2, S-15) expression could
+                            # collapse to a zero-length window for distant stations.
+                            "noiseWindow": (p_time - 18.0, p_time - 2.0),
                             "distanceKm": hypocentral_km,
-                            "network": station_key[0],
-                            "station": station_key[1],
+                            "network": station_key[0], "station": station_key[1],
                         })
+
                 if station_ml_amplitudes:
-                    station_amp = max(station_ml_amplitudes)
+                    # One maximum horizontal P/S amplitude per station, as described by CSN.
+                    strongest = max(station_ml_amplitudes, key=lambda row: row["amplitudeMm"])
                     ml_rows.append({
                         "network": station_key[0], "station": station_key[1],
-                        "amplitudeMm": station_amp,
+                        "amplitudeMm": strongest["amplitudeMm"],
                         "epicentralDistanceKm": epicentral_km,
                         "hypocentralDistanceKm": hypocentral_km,
+                        "component": strongest["channel"],
+                        "componentAmplitudes": component_amplitudes,
                     })
                 brune_candidates.extend(station_brune_candidates)
                 station_results.append({
                     "network": station_key[0], "station": station_key[1],
-                    "woodAndersonComponents": len(station_ml_amplitudes),
-                    "bruneFits": 0,
+                    "status": "amplitude_ok" if station_ml_amplitudes else ("response_ok_no_horizontal_amplitude" if response_ok else "no_response_corrected_channels"),
+                    "channelsAvailable": len(snapshots),
+                    "horizontalChannelsAvailable": horizontal_count,
+                    "verticalChannelsAvailable": vertical_count,
+                    "channelsResponseCorrected": response_ok,
+                    "woodAndersonHorizontalAmplitudes": len(station_ml_amplitudes),
+                    "bruneCandidates": len(station_brune_candidates),
+                    "sArrivalSource": s_time_source,
+                    "predictedSArrivalUTC": (datetime.fromtimestamp(s_time, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z") if s_time is not None else None),
+                    "predictedSMessage": predicted_s_error,
+                    "responseFailures": response_failures[:10],
+                    "epicentralDistanceKm": round(epicentral_km, 1),
                     "hypocentralDistanceKm": round(hypocentral_km, 1),
+                    "message": ("Amplitud Wood–Anderson horizontal medida." if station_ml_amplitudes
+                                else ("Sin componente horizontal con respuesta válida." if response_ok == 0
+                                      else "Respuesta corregida, pero no se obtuvo una ventana P/S horizontal con muestras suficientes.")),
                 })
 
-            ml = estimate_ml(ml_rows)
-            mww: dict[str, Any] = {
-                "value": None, "type": "Mww", "status": "not_checked",
-                "method": "Inversión de fase W", "source": "Centro Sismológico Nacional",
-                "sourceUrl": "https://www.csn.uchile.cl/focalmechanism/",
-                "message": "Mww se consulta cuando ML preliminar alcanza el umbral operativo 4,5.",
-            }
-            # Check the published CSN W-phase catalogue independently of the
-            # local ML calculation: response metadata can be incomplete even
-            # when the CSN has a valid Mww solution for the same earthquake.
-            mww = lookup_csn_mww(
-                str(solution.get("originTime", "")), event_lat, event_lon
-            )
+            ml = estimate_ml(ml_rows, minimum_stations=2)
+            mww = lookup_csn_mww(str(solution.get("originTime", "")), event_lat, event_lon)
             magnitude: dict[str, Any] = {
-                "status": "complete", "threshold": self.settings["magnitudeSwitchThreshold"],
+                "status": "complete" if ml.get("value") is not None or mww.get("value") is not None else "insufficient_data",
+                "threshold": self.settings["magnitudeSwitchThreshold"],
                 "ML": ml, "Mw": None, "Mww": mww, "preferred": None,
                 "stationDetails": station_results,
+                "stationsWithInstrumentResponse": sum(1 for row in station_results if row.get("channelsResponseCorrected", 0) > 0),
+                "stationsWithWoodAndersonAmplitude": ml.get("stationsUsed", 0),
                 "branch": "unresolved",
                 "thresholdMeaning": f"{self.settings['magnitudeSwitchThreshold']:.1f} es el umbral operativo configurable; no es un umbral establecido por el artículo del CSN.",
+                "diagnostics": {
+                    "eventStations": len(picks_by_station),
+                    "stationsWithWaveformBuffers": sum(1 for row in station_results if row.get("channelsAvailable", 0) > 0),
+                    "responseCorrectedChannels": sum(int(row.get("channelsResponseCorrected", 0)) for row in station_results),
+                    "stationMagnitudeRows": len(ml_rows),
+                    "stationsWithBothPhases": sum(1 for phases in picks_by_station.values() if "P" in phases and "S" in phases),
+                    "bulkStationXmlUsed": bool(cache_misses),
+                    "responseInventoryCacheHits": len(response_inventories) - len(cache_misses),
+                    "message": "Se usan amplitudes horizontales en Wood–Anderson. El motor registra por estación y canal los motivos de descarte; las cuentas instrumentales nunca se convierten directamente en magnitud.",
+                },
             }
-            if mww.get("value") is not None:
-                self._cancel_mww_retry(event_id)
-                magnitude.update({
-                    "branch": "wphase", "preferred": "Mww", "status": "complete",
-                    "message": "Mww procede de una solución de fase W publicada por el CSN, asociada al evento por tiempo y ubicación. Es una referencia externa del CSN, no una inversión W ejecutada por esta aplicación.",
-                })
-            elif ml.get("value") is None:
-                magnitude.update({
-                    "status": "insufficient_data", "message": ml.get("message"),
-                    "preferred": None,
-                })
-            elif select_magnitude_branch(float(ml["value"]), self.settings["magnitudeSwitchThreshold"]) == "ML":
-                magnitude.update({
-                    "branch": "local", "preferred": "ML",
-                    "message": f"Se aplica ML para valores preliminares menores que {self.settings['magnitudeSwitchThreshold']:.1f}. El resultado es experimental y la atenuación aún no está calibrada regionalmente para Chile.",
-                    "thresholdCaution": abs(float(ml["value"]) - self.settings["magnitudeSwitchThreshold"]) <= 0.2,
-                })
-            else:
-                # Brune Mw is a distinct spectral estimate; it is never labelled Mww.
+
+            def calculate_brune_fallback():
+                """Run spectral Mw once, grouping multiple components by station."""
                 brune_by_station: dict[tuple[str, str], list[dict[str, Any]]] = {}
                 for candidate in brune_candidates:
                     if self.stop_event.is_set():
                         break
                     fit = estimate_brune_mw(
-                        candidate["trace"],
-                        signal_window=candidate["signalWindow"],
-                        noise_window=candidate["noiseWindow"],
-                        distance_km=candidate["distanceKm"],
+                        candidate["trace"], signal_window=candidate["signalWindow"],
+                        noise_window=candidate["noiseWindow"], distance_km=candidate["distanceKm"],
                     )
                     if fit:
                         key = (candidate["network"], candidate["station"])
                         brune_by_station.setdefault(key, []).append(fit)
+                rows = []
                 for station_key, fits in brune_by_station.items():
                     best = min(fits, key=lambda row: row["spectralLogRms"])
-                    brune_rows.append({**best, "network": station_key[0], "station": station_key[1]})
+                    rows.append({**best, "network": station_key[0], "station": station_key[1]})
                 for detail in station_results:
-                    detail["bruneFits"] = len(brune_by_station.get(
-                        (detail["network"], detail["station"]), []
-                    ))
-                mw = aggregate_brune_results(brune_rows)
-                magnitude["Mw"] = mw
+                    detail["bruneFits"] = len(brune_by_station.get((detail["network"], detail["station"]), []))
+                magnitude["diagnostics"]["stationsWithBruneSpectrum"] = len(rows)
+                result = aggregate_brune_results(rows, minimum_stations=2)
+                magnitude["Mw"] = result
+                return result
+
+            if mww.get("value") is not None:
+                self._cancel_mww_retry(event_id)
+                magnitude.update({
+                    "branch": "wphase", "preferred": "Mww", "status": "complete",
+                    "message": "Mww publicada por el CSN mediante inversión de fase W. Es una referencia externa, no una inversión W ejecutada por esta aplicación.",
+                })
+            elif ml.get("value") is None and brune_candidates:
+                # Do not let an unavailable ML calculation suppress a usable
+                # two-station spectral Mw attempt. Brune is a separate observable
+                # and can succeed when WA phases or the <600 km ML subset are absent.
+                mw = calculate_brune_fallback()
+                if mw.get("value") is not None:
+                    magnitude.update({
+                        "branch": "moment_fallback", "preferred": "Mw",
+                        "status": "preliminary_low_confidence" if mw.get("stationsUsed", 0) == 2 else "experimental",
+                        "message": "ML no pudo obtener dos amplitudes válidas; se conserva Mw Brune como estimación espectral independiente. Resultado experimental y de baja confianza con dos estaciones.",
+                    })
+                else:
+                    diagnostic_counts = magnitude["diagnostics"]
+                    magnitude.update({
+                        "status": "insufficient_data", "preferred": None,
+                        "message": (ml.get("message") or "No hay al menos dos estaciones con amplitudes Wood–Anderson horizontales válidas.") +
+                                    f" Se asociaron {diagnostic_counts['eventStations']} estaciones; "
+                                    f"{diagnostic_counts['stationsWithWaveformBuffers']} conservan trazas, "
+                                    f"{diagnostic_counts['responseCorrectedChannels']} canales corrigieron respuesta y "
+                                    f"{diagnostic_counts.get('stationsWithBruneSpectrum', 0)} estaciones aportaron espectros Brune. "
+                                    "Revisa el diagnóstico individual de estación/canal.",
+                    })
+            elif ml.get("value") is None:
+                diagnostic_counts = magnitude["diagnostics"]
+                magnitude.update({
+                    "status": "insufficient_data",
+                    "preferred": None,
+                    "message": (ml.get("message") or "No hay al menos dos estaciones con amplitudes Wood–Anderson horizontales válidas.") +
+                                f" Se asociaron {diagnostic_counts['eventStations']} estaciones; "
+                                f"{diagnostic_counts['stationsWithWaveformBuffers']} conservan trazas y "
+                                f"{diagnostic_counts['responseCorrectedChannels']} canales corrigieron respuesta. "
+                                "Revisa el diagnóstico individual de estación/canal.",
+                })
+            elif select_magnitude_branch(float(ml["value"]), self.settings["magnitudeSwitchThreshold"]) == "ML":
+                magnitude.update({
+                    "branch": "local", "preferred": "ML",
+                    "status": "preliminary_low_confidence" if ml.get("stationsUsed", 0) == 2 else "complete",
+                    "message": f"ML preliminar calculada con {ml.get('stationsUsed', 0)} estaciones. Dos estaciones producen una estimación de baja confianza; la corrección de atenuación requiere calibración regional chilena.",
+                    "thresholdCaution": abs(float(ml["value"]) - self.settings["magnitudeSwitchThreshold"]) <= 0.2,
+                })
+            else:
+                mw = calculate_brune_fallback()
                 preliminary_ml = float(ml["value"])
-                preferred_after_brune = select_preferred_magnitude(
-                    preliminary_ml, mw.get("value"), mww.get("value")
-                )
+                preferred_after_brune = select_preferred_magnitude(preliminary_ml, mw.get("value"), mww.get("value"),
+                                                                   threshold=self.settings["magnitudeSwitchThreshold"])
                 if preferred_after_brune == "Mw":
                     magnitude.update({
-                        "branch": "moment", "preferred": "Mw", "status": "partial",
-                        "message": "No se encontró aún una solución Mww coincidente en el catálogo CSN. Se muestra Mw espectral Brune como estimación experimental de respaldo, no como Mww.",
+                        "branch": "moment", "preferred": "Mw",
+                        "status": "complete" if mw.get("stationsUsed", 0) >= 3 else "preliminary_low_confidence",
+                        "message": "Mw espectral Brune experimental. Con dos estaciones se marca como preliminar de baja confianza; no es Mww.",
                         "thresholdCaution": 0 <= preliminary_ml - self.settings["magnitudeSwitchThreshold"] <= 0.2,
                     })
                 elif mw.get("value") is not None and preliminary_ml >= 6.5:
                     magnitude.update({
                         "branch": "large_event_waiting_wphase", "preferred": None, "status": "partial",
-                        "message": "El tamaño preliminar es alto y no se encontró Mww publicada por el CSN. Mw Brune se conserva solo como diagnóstico y no se selecciona como magnitud preferida; se requiere fase W/tensor de momento.",
+                        "message": "Mw Brune se conserva como diagnóstico; para eventos grandes se requiere Mww/W-phase o una inversión de tensor validada.",
                     })
                 else:
                     magnitude.update({
-                        "branch": "moment_pending", "preferred": None,
-                        "status": "partial",
-                        "message": "ML preliminar alcanzó 4,5, pero no se encontró una Mww coincidente ni se obtuvieron tres espectros S válidos para Mw Brune. No se fuerza una magnitud preferida.",
+                        "branch": "moment_pending", "preferred": None, "status": "partial",
+                        "message": "ML superó el umbral operativo, pero aún no hay suficientes espectros S con SNR para Mw Brune ni Mww coincidente.",
                     })
                 if preliminary_ml >= self.settings["magnitudeSwitchThreshold"] and mww.get("status") in {"not_found", "source_unavailable", "detail_unavailable"}:
                     self._schedule_mww_retry(event, magnitude, attempt=1)
+
             with self.associator._lock:
                 for stored in self.associator.events:
                     if stored.get("id") == event_id:
@@ -2276,7 +2594,7 @@ class _AutomaticMonitorWorker:
             magnitude = {
                 "status": "error", "ML": None, "Mw": None, "Mww": None, "preferred": None,
                 "message": f"Error en cálculo de magnitud: {str(exc)[:220]}",
-                "warning": "No se generó una magnitud por falta de datos o respuesta instrumental válida.",
+                "warning": "No se generó una magnitud. Revisa el detalle de error y la respuesta instrumental de las estaciones.",
             }
             self.emit({"type": "magnitude", "eventId": event_id, "magnitude": magnitude})
 
@@ -2291,7 +2609,10 @@ class _AutomaticMonitorWorker:
         if not meta or not len(trace.data):
             return
         sr = float(trace.stats.sampling_rate)
-        data = np.asarray(trace.data, dtype=np.float64)
+        # Keep the long rolling archive in float32 to fit more stations/channels
+        # within the free web-service memory budget. Processing snapshots are
+        # promoted to float64 immediately before filtering and inversion.
+        data = np.asarray(trace.data, dtype=np.float32)
         start_ts = float(trace.stats.starttime.timestamp)
         with self.buffer_lock:
             buf = self.buffers.get(key)
@@ -2308,9 +2629,11 @@ class _AutomaticMonitorWorker:
                     if new_data.size:
                         buf["data"] = np.concatenate((buf["data"], new_data))
                         buf["last_end"] = start_ts + len(data) / sr
-                    # Retain 240 s so older P arrivals remain available when
-                    # the network association completes and magnitude is computed.
-                    max_samples = int(sr * 240)
+                    # Retain seven minutes so earlier P/noise windows remain
+                    # available when S arrivals from more distant stations finish
+                    # the association and the magnitude worker starts. Stored as
+                    # float32 to control memory across the expanded station set.
+                    max_samples = int(sr * 420)
                     if len(buf["data"]) > max_samples:
                         trim = len(buf["data"]) - max_samples
                         buf["data"] = buf["data"][trim:]
@@ -2404,8 +2727,8 @@ class _AutomaticMonitorWorker:
 
     def _run_fdsn_fallback(self):
         stations = _even_station_sample(self.stations, self.settings["maxFdsnStations"])
-        if len(stations) < 4:
-            self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos cuatro estaciones con canales verticales y horizontales."})
+        if len(stations) < 2:
+            self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos dos estaciones con canales verticales y horizontales."})
             return
         self.mode = "fdsn_poll"
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
@@ -2473,8 +2796,9 @@ def monitor_config():
         "region": settings["region"],
         "maxSeedLinkStations": settings["maxSeedLinkStations"],
         "maxFdsnStations": settings["maxFdsnStations"],
-        "defaultMinimumDetectionStations": 4,
-        "defaultMaximumLocationStations": 12,
+        "defaultMinimumDetectionStations": 2,
+        "maximumLocationStations": MAX_EVENT_STATIONS,
+        "locationStationMaximumPolicy": "all detected event stations up to the server capacity; no user-selected cap",
         "fdsnPollIntervalSeconds": settings["fdsnPollIntervalSeconds"],
         "fdsnWindowSeconds": settings["fdsnWindowSeconds"],
         "detection": {key: settings[key] for key in ("filterLowHz", "filterHighHz", "staSeconds", "ltaSeconds", "triggerOn", "triggerOff", "minimumCandidateRatio")},
@@ -2492,15 +2816,15 @@ async def websocket_monitor(websocket: WebSocket):
         await websocket.close(code=1013)
         return
     try:
-        min_stations = int(websocket.query_params.get("minStations", "4"))
-        max_stations = int(websocket.query_params.get("maxStations", "12"))
+        min_stations = int(websocket.query_params.get("minStations", "2"))
+        max_stations = int(websocket.query_params.get("maxStations", str(MAX_EVENT_STATIONS)))
     except ValueError:
         await websocket.send_json({"type": "error", "message": "Los límites de estaciones deben ser números enteros."})
         await websocket.close(code=1008)
         _monitor_lock.release()
         return
-    if not (3 <= min_stations <= 20 and min_stations <= max_stations <= 28):
-        await websocket.send_json({"type": "error", "message": "Límites inválidos: mínimo 3–20 y máximo entre el mínimo y 28 estaciones."})
+    if not (2 <= min_stations <= 20 and min_stations <= max_stations <= MAX_EVENT_STATIONS):
+        await websocket.send_json({"type": "error", "message": f"Límites inválidos: mínimo 2–20 y máximo automático hasta {MAX_EVENT_STATIONS} estaciones."})
         await websocket.close(code=1008)
         _monitor_lock.release()
         return

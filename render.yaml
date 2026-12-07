@@ -17,9 +17,9 @@ services:
       - key: SEEDLINK_ENABLED
         value: "true"
       - key: MAX_SEEDLINK_STATIONS
-        value: "28"
+        value: "64"
       - key: MAX_FDSN_FALLBACK_STATIONS
-        value: "12"
+        value: "48"
       - key: FDSN_POLL_INTERVAL
         value: "60"
       - key: FDSN_WINDOW_SECONDS

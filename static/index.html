@@ -24,6 +24,7 @@
       </div>
       <div class="topbar-right">
         <div id="connectionBadge" class="connection-badge pending"><i></i><span>Conectando con CSN</span></div>
+        <button id="themeToggleButton" class="button outline small theme-toggle" type="button">☾ Modo oscuro</button>
         <a class="source-link" href="https://owl.csn.uchile.cl/webrttv-station/" target="_blank" rel="noopener">WebRTTV CSN <span>↗</span></a>
       </div>
     </header>
@@ -71,11 +72,11 @@
       <section class="national-dashboard">
         <div class="map-workspace panel">
           <div class="map-toolbar">
-            <div class="map-title-block"><span class="section-index">01 / OPERACIONES EN VIVO</span><h2>Mapa de actividad sísmica</h2><p id="monitorNetworkSummary">Fondo cartográfico satelital o topográfico · Red nacional y detecciones en tiempo real.</p></div>
+            <div class="map-title-block"><span class="section-index">01 / OPERACIONES EN VIVO</span><h2>Mapa de actividad sísmica</h2><p id="monitorNetworkSummary">Red nacional, estaciones receptoras y asociaciones de fase en tiempo real.</p></div>
             <div class="map-toolbar-right">
               <div class="station-threshold-control" aria-label="Umbral de estaciones para localización">
                 <label>LOCALIZACIÓN · ESTACIONES</label>
-                <div class="threshold-inputs"><span>Mín.</span><select id="minStationDetections" aria-label="Mínimo de estaciones detectando"><option value="3">3</option><option value="4" selected>4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option><option value="10">10</option></select><span>Máx.</span><select id="maxStationDetections" aria-label="Máximo de estaciones usadas"><option value="6">6</option><option value="8">8</option><option value="10">10</option><option value="12" selected>12</option><option value="16">16</option><option value="20">20</option><option value="24">24</option><option value="28">28</option></select></div>
+                <div class="threshold-inputs"><span>Mín.</span><select id="minStationDetections" aria-label="Mínimo de estaciones detectando"><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select><span class="auto-maximum" title="El máximo depende de las estaciones disponibles y del límite operativo del servidor">Máx. automático</span></div>
               </div>
               <div class="map-actions"><button id="mapHomeButton" class="button outline small" type="button">Chile</button><button id="mapFullscreenButton" class="button outline small" type="button">Expandir ⛶</button></div>
             </div>
@@ -85,9 +86,9 @@
             <div class="map-live-legend"><span><i class="map-dot active-dot"></i>Recibiendo señal</span><span><i class="map-dot reported-dot"></i>Activa reportada</span><span><i class="map-dot inactive-dot"></i>Sin datos recientes</span><span><i class="map-dot pick-dot"></i>Detección de fase</span><span><i class="map-dot event-dot"></i>Hipocentro preliminar</span></div>
             <div class="map-live-stamp"><span class="pulse-dot"></span><span id="mapFeedLabel">MONITOR INACTIVO</span></div>
             <div class="map-association-overlay" id="mapAssociationOverlay">
-              <div class="association-overlay-head"><span class="association-beacon"></span><strong id="mapAssociationTitle">Sin asociación activa</strong><span id="mapAssociationCount">0 / 4</span></div>
+              <div class="association-overlay-head"><span class="association-beacon"></span><strong id="mapAssociationTitle">Sin asociación activa</strong><span id="mapAssociationCount">0 / 2</span></div>
               <div class="association-progress"><span id="mapAssociationProgress"></span></div>
-              <small id="mapAssociationHint">El sistema localizará solo cuando coincidan estaciones suficientes.</small>
+              <small id="mapAssociationHint">Con dos estaciones P/S se permite localización bilateral preliminar; con tres o más se intenta resolver la profundidad.</small>
             </div>
             <section class="map-floating-card active-event-card" id="activeEventPanel" aria-live="polite">
               <div class="floating-card-topline"><span class="floating-status-dot"></span><span id="activeEventStatus">SIN EVENTO ASOCIADO</span><span class="floating-card-time" id="activeEventTime">—</span></div>
@@ -113,6 +114,10 @@
                 <span id="activeEventMagState">La magnitud aparecerá cuando haya datos instrumentales suficientes.</span>
                 <a id="activeEventMwwSource" class="active-mww-source hidden" href="https://www.csn.uchile.cl/focalmechanism/" target="_blank" rel="noopener">Ver solución W-phase del CSN ↗</a>
               </div>
+              <details class="active-event-diagnostics" id="activeEventDiagnostics">
+                <summary>Diagnóstico de estaciones y canales</summary>
+                <div id="activeEventDiagnosticRows" class="active-event-diagnostic-rows">Aún no hay diagnóstico instrumental.</div>
+              </details>
               <button type="button" id="activeEventCenter" class="floating-card-action" disabled>⌖ Centrar localización</button>
             </section>
 
@@ -324,7 +329,7 @@
       <div class="settings-grid">
         <section class="settings-section">
           <h3>Región de monitoreo</h3>
-          <p>Delimita el área de estaciones que se incorporarán automáticamente.</p>
+          <p>Incluye Chile continental, Rapa Nui y el extremo austral; el sistema incorpora automáticamente las estaciones disponibles dentro de esta área.</p>
           <div class="settings-fields two">
             <label>Latitud mínima<input id="cfgMinLat" type="number" step="0.1"></label>
             <label>Latitud máxima<input id="cfgMaxLat" type="number" step="0.1"></label>
@@ -335,8 +340,8 @@
         <section class="settings-section">
           <h3>Adquisición de datos</h3>
           <div class="settings-fields two">
-            <label>Estaciones SeedLink<input id="cfgSeedStations" type="number" min="4" max="28"></label>
-            <label>Estaciones respaldo FDSN<input id="cfgFdsnStations" type="number" min="4" max="12"></label>
+            <label>Capacidad automática SeedLink<input id="cfgSeedStations" type="number" value="64" disabled></label>
+            <label>Capacidad automática FDSN<input id="cfgFdsnStations" type="number" value="48" disabled></label>
             <label>Intervalo FDSN (s)<input id="cfgFdsnPoll" type="number" min="30" max="180"></label>
             <label>Ventana FDSN (s)<input id="cfgFdsnWindow" type="number" min="30" max="180"></label>
             <label>Retardo de datos (s)<input id="cfgFdsnDelay" type="number" min="5" max="45"></label>
@@ -361,10 +366,9 @@
             <label>Ventana de asociación (s)<input id="cfgAssociationWindow" type="number" min="90" max="210" step="5"></label>
             <label>RMS máximo aceptado (s)<input id="cfgMaxRms" type="number" min="0.8" max="4" step="0.1"></label>
             <label>GAP azimutal máximo (°)<input id="cfgMaxGap" type="number" min="120" max="300" step="5"></label>
-            <label>Umbral mínimo de estaciones<select id="cfgMinStations"><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label>
-            <label>Máximo de estaciones por cálculo<select id="cfgMaxStations"><option>6</option><option>8</option><option>10</option><option>12</option><option>16</option><option>20</option><option>24</option><option>28</option></select></label>
+            <label>Umbral mínimo de estaciones<select id="cfgMinStations"><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label>
           </div>
-          <small class="settings-note">El mínimo cuenta estaciones únicas con fase P; se exige además una fase S compatible. La calidad geométrica y los residuales se evalúan por separado.</small>
+          <small class="settings-note">Con dos estaciones se exige P en ambas y al menos una S; la profundidad se fija provisionalmente a 10 km. Con tres o más estaciones el motor intenta resolver también la profundidad. El mínimo puede ser 2 o más; la aplicación incorpora automáticamente todas las estaciones disponibles dentro de su capacidad operativa.</small>
         </section>
         <section class="settings-section">
           <h3>Visualización y avisos</h3>

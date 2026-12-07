@@ -30,17 +30,31 @@ obspy>=1.5.2,<1.6
 # - Las preferencias, exclusiones, mapa inicial y umbrales se guardan en el navegador.
 # - STA/LTA y refinamiento AIC proponen llegadas P/S; no certifican por si solos
 #   que se trate de un sismo.
-# - La asociacion exige estaciones unicas, suficientes fases y una ventana temporal.
-# - La localizacion usa TauP con IASP91 y controles de RMS, GAP, condicion numerica,
-#   profundidad e incertidumbre. Es experimental y requiere revision.
+# - La asociacion admite desde dos estaciones unicas: exige una fase P en ambas
+#   y al menos una fase S compatible. Con dos estaciones se fija profundidad de
+#   prueba a 10 km y la solucion queda expresamente marcada de baja confianza.
+# - Con tres o mas estaciones se intenta resolver latitud, longitud, profundidad
+#   y origen, aplicando controles de RMS, GAP, condicion numerica y profundidad.
+# - El maximo de estaciones por evento lo determina el numero de estaciones
+#   recibidas en la sesion, con un techo de recursos del servidor (64). El monitor
+#   descubre y usa la red disponible; no requiere seleccionar estaciones a mano.
+# - Se conservan hasta 420 s de trazas por canal, en float32, para no perder las
+#   ventanas P/ruido cuando las S de estaciones mas lejanas llegan mas tarde.
+# - Si una estacion aporta P pero el detector no marca su S, el motor calcula una
+#   llegada S teorica con TauP/IASP91 para orientar las ventanas de amplitud y el
+#   espectro. Esa S predicha se identifica como teorica y no como pick observado.
 #
 # MAGNITUDES
-# - ML: simula Wood-Anderson de periodo libre 0,8 s, mide amplitudes P/S y limita
-#   las estaciones a menos de 600 km. La referencia del articulo CSN es 0,001 mm
-#   a 100 km. El termino de atenuacion usado en la estimacion provisional procede
-#   de Bakun-Joyner (California central) y NO esta calibrado para Chile.
+# - ML: simula Wood-Anderson de periodo libre 0,8 s y mide amplitudes P/S de
+#   componentes horizontales. Aplica el corte de estaciones a menos de 600 km.
+#   La referencia del articulo CSN es 0,001 mm a 100 km. El termino de atenuacion
+#   provisional procede de Bakun-Joyner (California central), NO calibrado en Chile.
+# - ML se intenta con dos o mas estaciones con amplitud Wood-Anderson valida;
+#   con dos estaciones se marca preliminar de baja confianza.
 # - Mw: ajuste espectral Brune omega-cuadrado con parametros de propagacion asumidos.
-#   Es una estimacion experimental, no una inversion oficial del CSN.
+#   Se intenta desde el umbral ML configurable y tambien como alternativa si ML no
+#   puede calcularse pero existen dos espectros S validos. Con dos estaciones se
+#   marca preliminar de baja confianza; no es una inversion oficial del CSN.
 # - Mww: solo se adjunta cuando existe una solucion W-phase publicada por el CSN
 #   que coincide en tiempo y ubicacion. Esta aplicacion no ejecuta localmente una
 #   inversion W-phase independiente.
@@ -88,3 +102,19 @@ obspy>=1.5.2,<1.6
 # - La deteccion automatica puede presentar falsos positivos por ruido o transitorios.
 # - Los registros y el historial de sesion se conservan en memoria del monitor y en
 #   el navegador; exporta el historial para conservar una copia.
+
+# ACTUALIZACION OPERATIVA
+# - Localizacion bilateral experimental: 2 estaciones con P en ambas y al menos una S;
+#   fija profundidad provisional a 10 km y conserva una etiqueta de muy baja confianza.
+# - Con 3 o mas estaciones se intenta resolver latitud, longitud, profundidad y origen.
+# - La estimacion ML de red y el ajuste espectral Mw aceptan 2 estaciones validas;
+#   dos estaciones siempre producen resultados de baja confianza.
+# - El maximo de estaciones de un evento se decide automaticamente con las estaciones
+#   descubiertas, limitado por la capacidad de adquisicion del servidor (64 SeedLink /
+#   48 FDSN de respaldo y maximo de 64 estaciones por asociacion).
+# - El calculo de magnitud espera a que las ventanas S teoricas/observadas hayan
+#   podido entrar en los buffers (con espera limitada) y presenta un diagnostico
+#   por estacion/canal para explicar por que una amplitud o espectro fue descartado.
+# - Una solucion con dos estaciones no resuelve profundidad; el 10 km fijo es una
+#   restriccion de trabajo, no una medicion. La magnitud de dos estaciones se
+#   conserva como preliminar y no debe confundirse con una magnitud oficial.
