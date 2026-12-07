@@ -1,4 +1,4 @@
-# SismoAnálisis Chile — Web App v0.6
+# SismoAnálisis Chile — Web App v0.7
 
 Monitor sismológico web de investigación para Chile. No requiere instalar Python ni ObsPy en el computador del usuario. El procesamiento se ejecuta en Render y el navegador muestra el estado, las estaciones, las señales recientes, las detecciones y las soluciones preliminares.
 
@@ -73,7 +73,7 @@ El respaldo FDSN está acotado para reducir consumo: 12 estaciones por ciclo, ve
 - Render Free: https://render.com/docs/free
 
 
-## Mejoras v0.6 — mapa nacional y arranque más rápido
+## Mejoras del mapa nacional y adquisición
 
 - El mapa de Chile es ahora la vista principal; eventos, estaciones, estado de adquisición y señales recientes aparecen en paneles laterales.
 - Los eventos de la lista se pueden enfocar directamente en el mapa; los marcadores distinguen estaciones que reciben datos, estaciones reportadas activas e inactivas.
@@ -85,3 +85,14 @@ El respaldo FDSN está acotado para reducir consumo: 12 estaciones por ciclo, ve
 - Render utiliza `/api/ready` como health check local, sin esperar respuestas de los servidores externos del CSN.
 
 Estos ajustes reducen operaciones y retrasos, pero la primera consulta al CSN puede seguir tardando según la disponibilidad del servicio. Render Free también puede presentar cold starts tras inactividad.
+
+
+## v0.7 — Umbrales de asociación ajustables
+
+- Mapa nacional como elemento principal con visualización de estaciones y detecciones P/S candidatas en su ubicación real.
+- Controles de mínimo y máximo de estaciones para intentar una localización automática (mínimo configurable 3–20; máximo configurable hasta 28).
+- El asociador exige al menos el mínimo de estaciones con fase P y al menos una fase S compatible. Si hay más estaciones que el máximo, limita el cálculo a las de mayor puntuación STA/LTA, conservando ambas fases compatibles por estación.
+- El mapa muestra el progreso de asociación (estaciones detectadas / mínimo necesario).
+- La solución solo se presenta como preliminar si además cumple los controles de convergencia, residuos, GAP y condicionamiento ya existentes.
+
+Los umbrales son filtros operativos experimentales, no un estándar de localización oficial. El número mínimo requerido depende de la geometría, la calidad de picks y el modelo de velocidades; aun cumpliendo el conteo, una solución puede ser rechazada por controles de calidad.

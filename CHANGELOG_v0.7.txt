@@ -1,0 +1,19 @@
+SismoAnálisis Chile v0.7 — Mapa operativo y umbrales de asociación
+
+Interfaz
+- Rediseño profesional del panel principal, mapa nacional dominante y jerarquía visual de sala de operaciones.
+- Leyenda del mapa ampliada: estaciones recibiendo, estaciones reportadas activas, estaciones sin datos, detecciones P/S y localizaciones preliminares.
+- Se dibujan las detecciones automáticas en las coordenadas de cada estación.
+- Superposición sobre el mapa con el progreso de asociación (estaciones P detectadas / mínimo necesario).
+- Controles de mínimo y máximo de estaciones utilizados para intentar una localización.
+- Diseño responsive para escritorio, portátil y móvil.
+
+Motor
+- El WebSocket acepta minStations y maxStations como parámetros de sesión.
+- Asociador exige el mínimo configurado de estaciones únicas con fase P y al menos una fase S compatible.
+- Si las detecciones superan el máximo, selecciona las estaciones con mayor puntuación STA/LTA, sumando sus fases S compatibles.
+- La aceptación final mantiene los controles de convergencia, condicionamiento, profundidad en límites, RMS y GAP.
+
+Límites
+- Los umbrales no garantizan por sí solos una localización válida ni sustituyen revisión sismológica.
+- No se añade magnitud sísmica calibrada.

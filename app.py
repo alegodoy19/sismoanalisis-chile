@@ -29,10 +29,10 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.6 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.7 (research; hosted web app)"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.6.0")
+app = FastAPI(title="SismoAnálisis Chile", version="0.7.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -153,7 +153,7 @@ def ready():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "ready": True,
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
@@ -165,7 +165,7 @@ def health():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "ready": True,
         "sourceChecks": "not-run",
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -183,7 +183,7 @@ def health_sources():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.6"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.7"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
@@ -200,7 +200,7 @@ def health_sources():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
@@ -653,7 +653,7 @@ def _monitor_station_cycle(station: StationSelection, start: str, end: str,
         response = requests.post(
             DATASELECT_URL,
             data="\n".join(selection_lines),
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.6"},
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.7"},
             timeout=25,
         )
     except requests.RequestException as exc:
@@ -1262,7 +1262,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
         "includerestricted": "false",
     }
     response = requests.get(STATION_URL, params=params, timeout=(4, 24),
-                            headers={"User-Agent": "SismoAnalisisChile/0.6"})
+                            headers={"User-Agent": "SismoAnalisisChile/0.7"})
     if response.status_code >= 400:
         raise RuntimeError(f"FDSN Station HTTP {response.status_code}: {response.text[:160]}")
     text = response.text or ""
@@ -1275,7 +1275,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
             xml_params = dict(params)
             xml_params["format"] = "xml"
             response = requests.get(STATION_URL, params=xml_params, timeout=(4, 24),
-                                    headers={"User-Agent": "SismoAnalisisChile/0.6"})
+                                    headers={"User-Agent": "SismoAnalisisChile/0.7"})
             response.raise_for_status()
             inventory = _stationxml_to_inventory(response.content)
     if not inventory:
@@ -1286,7 +1286,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
 def _fetch_seedlink_status_rows() -> tuple[list[tuple[str, str, str]], bool]:
     try:
         page = requests.get(MONITOR_INDEX_URL, timeout=(3, 7),
-                            headers={"User-Agent": "SismoAnalisisChile/0.6"})
+                            headers={"User-Agent": "SismoAnalisisChile/0.7"})
         if page.status_code != 200 or not page.text:
             return [], False
         parser = _SeedLinkMonitorHTMLParser()
@@ -1363,9 +1363,11 @@ def discover_live_stations(progress=None) -> tuple[list[dict[str, Any]], dict[st
 
 class _AutoNetworkAssociator:
     """Conservative multi-station association with a single async solver worker."""
-    def __init__(self, emit):
+    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12):
         from collections import deque
         self.emit = emit
+        self.min_stations = max(3, min(20, int(min_stations)))
+        self.max_stations = max(self.min_stations, min(28, int(max_stations)))
         self.picks = deque(maxlen=500)
         self.attempted: set[str] = set()
         self.events: list[dict[str, Any]] = []
@@ -1384,6 +1386,30 @@ class _AutoNetworkAssociator:
             self.picks = type(self.picks)(
                 [p for p in self.picks if parse_utc(p["time"]).timestamp() >= t - 210], maxlen=500
             )
+            recent = list(self.picks)
+            p_rows = [p for p in recent if p.get("phase") == "P"]
+            # Report progress using the same 188-second association window that
+            # the locator evaluates, rather than pooling unrelated P picks from
+            # the entire rolling buffer.
+            best_cluster: list[dict[str, Any]] = []
+            best_count = 0
+            for anchor in p_rows[-12:]:
+                anchor_time = parse_utc(anchor["time"]).timestamp()
+                cluster_rows = [
+                    p for p in p_rows
+                    if anchor_time - 8 <= parse_utc(p["time"]).timestamp() <= anchor_time + 180
+                ]
+                count = len({(p["network"], p["station"]) for p in cluster_rows})
+                if count > best_count:
+                    best_count = count
+                    best_cluster = cluster_rows
+            detected_stations = {(p["network"], p["station"]) for p in best_cluster}
+        self.emit({
+            "type": "association", "status": "collecting",
+            "stations": len(detected_stations), "minimum": self.min_stations,
+            "maximum": self.max_stations, "picks": len(best_cluster),
+            "message": f"{len(detected_stations)} de {self.min_stations} estaciones mínimas con fase P asociada en la misma ventana.",
+        })
         self._try_solve()
 
     def _try_solve(self):
@@ -1394,10 +1420,11 @@ class _AutoNetworkAssociator:
             if now - self.last_attempt < 12 or self._solve_lock.locked():
                 return
             recent = list(self.picks)
-        if len(recent) < 5:
+        if len(recent) < self.min_stations:
             return
         p_rows = sorted([p for p in recent if p["phase"] == "P"], key=lambda p: p["time"])
-        if len(p_rows) < 4:
+        unique_p_stations = {(p["network"], p["station"]) for p in p_rows}
+        if len(unique_p_stations) < self.min_stations:
             return
 
         for anchor in p_rows[:8]:
@@ -1419,10 +1446,33 @@ class _AutoNetworkAssociator:
                     delta = parse_utc(s_pick["time"]).timestamp() - parse_utc(p_pick["time"]).timestamp()
                     if 0.8 <= delta <= 180:
                         selected.append(s_pick)
-            unique_stations = {(p["network"], p["station"]) for p in selected}
+            # One P pick per station is the basis for the station threshold.
+            # If more stations contribute than the user maximum, retain the
+            # strongest station picks and their compatible S arrivals.
+            station_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in selected:
+                station_rows.setdefault((row["network"], row["station"]), []).append(row)
+            if len(station_rows) < self.min_stations:
+                self.emit({
+                    "type": "association", "status": "collecting",
+                    "stations": len(station_rows), "minimum": self.min_stations,
+                    "maximum": self.max_stations, "picks": len(selected),
+                    "message": f"Asociación en curso: {len(station_rows)}/{self.min_stations} estaciones mínimas.",
+                })
+                continue
+            if len(station_rows) > self.max_stations:
+                ranked = sorted(
+                    station_rows.items(),
+                    key=lambda item: max(float(p.get("score", 0) or 0) for p in item[1])
+                        + (0.12 if any(p["phase"] == "S" for p in item[1]) else 0),
+                    reverse=True,
+                )[:self.max_stations]
+                station_rows = dict(ranked)
+            selected = [p for rows in station_rows.values() for p in rows]
+            unique_stations = set(station_rows)
             p_count = sum(1 for p in selected if p["phase"] == "P")
             s_count = sum(1 for p in selected if p["phase"] == "S")
-            if len(unique_stations) < 4 or p_count < 4 or s_count < 1:
+            if len(unique_stations) < self.min_stations or p_count < self.min_stations or s_count < 1:
                 continue
             signature = "|".join(sorted(
                 f"{p['network']}.{p['station']}.{p['phase']}.{p['time']}" for p in selected
@@ -1463,7 +1513,7 @@ class _AutoNetworkAssociator:
                 and not solution.get("depthAtSearchBoundary")
                 and solution.get("rmsSeconds", 999) <= 2.5
                 and solution.get("azimuthalGapDeg", 360) <= 270
-                and solution.get("usedStations", 0) >= 4
+                and self.min_stations <= solution.get("usedStations", 0) <= self.max_stations
             )
             if not accepted:
                 self.emit({"type": "association", "status": "debil",
@@ -1502,6 +1552,8 @@ class _AutoNetworkAssociator:
                     "status": "preliminar",
                     "stationCount": solution.get("usedStations", station_count),
                     "pickCount": solution.get("usedPicks", len(selected)),
+                    "minimumStations": self.min_stations,
+                    "maximumStations": self.max_stations,
                     "solution": solution,
                     "picks": selected,
                     "reviewStatus": "Automático experimental; requiere revisión sismológica.",
@@ -1530,8 +1582,10 @@ class _AutoNetworkAssociator:
 
 class _AutomaticMonitorWorker:
     """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
-    def __init__(self, out_queue: queue.Queue):
+    def __init__(self, out_queue: queue.Queue, min_stations: int = 4, max_stations: int = 12):
         self.out_queue = out_queue
+        self.min_stations = max(3, min(20, int(min_stations)))
+        self.max_stations = max(self.min_stations, min(28, int(max_stations)))
         self.stop_event = threading.Event()
         self.client = None
         self.thread: threading.Thread | None = None
@@ -1541,7 +1595,7 @@ class _AutomaticMonitorWorker:
         self.last_pick_eval: dict[tuple[str, str, str, str], float] = {}
         self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
         self.pick_signatures: set[str] = set()
-        self.associator = _AutoNetworkAssociator(self.emit)
+        self.associator = _AutoNetworkAssociator(self.emit, self.min_stations, self.max_stations)
         self.mode = ""
 
     def emit(self, payload: dict[str, Any]):
@@ -1813,7 +1867,7 @@ _monitor_worker: _AutomaticMonitorWorker | None = None
 @app.get("/api/monitor/config")
 def monitor_config():
     return {
-        "applicationVersion": "0.6.0",
+        "applicationVersion": "0.7.0",
         "mode": "automatic-network-monitor",
         "discoveryCacheSeconds": DISCOVERY_CACHE_SECONDS,
         "seedlinkEnabled": SEEDLINK_ENABLED,
@@ -1822,6 +1876,10 @@ def monitor_config():
         "seedlinkPortIsStandardNotCSNConfirmed": True,
         "region": AUTO_REGION,
         "maxSeedLinkStations": MAX_SEEDLINK_STATIONS,
+        "defaultMinimumDetectionStations": 4,
+        "defaultMaximumLocationStations": 12,
+        "supportedMinimumStations": [3, 4, 5, 6, 8, 10],
+        "supportedMaximumStations": [6, 8, 10, 12, 16, 20, 24, 28],
         "maxFdsnFallbackStations": MAX_FDSN_FALLBACK_STATIONS,
         "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
         "fdsnWindowSeconds": FDSN_WINDOW_SECONDS,
@@ -1836,8 +1894,21 @@ async def websocket_monitor(websocket: WebSocket):
         await websocket.send_json({"type": "error", "message": "Ya existe una sesión de monitoreo activa en este servicio. Cierra la otra pestaña e inténtalo de nuevo."})
         await websocket.close(code=1013)
         return
+    try:
+        min_stations = int(websocket.query_params.get("minStations", "4"))
+        max_stations = int(websocket.query_params.get("maxStations", "12"))
+    except ValueError:
+        await websocket.send_json({"type": "error", "message": "Los límites de estaciones deben ser números enteros."})
+        await websocket.close(code=1008)
+        _monitor_lock.release()
+        return
+    if not (3 <= min_stations <= 20 and min_stations <= max_stations <= 28):
+        await websocket.send_json({"type": "error", "message": "Límites inválidos: mínimo 3–20 y máximo entre el mínimo y 28 estaciones."})
+        await websocket.close(code=1008)
+        _monitor_lock.release()
+        return
     out_queue: queue.Queue = queue.Queue(maxsize=2500)
-    worker = _AutomaticMonitorWorker(out_queue)
+    worker = _AutomaticMonitorWorker(out_queue, min_stations=min_stations, max_stations=max_stations)
     _monitor_worker = worker
     thread = threading.Thread(target=worker.run, name="sismo-live-monitor", daemon=True)
 
@@ -1853,7 +1924,8 @@ async def websocket_monitor(websocket: WebSocket):
     try:
         # Send the handshake before starting the worker/sender task so only one
         # coroutine writes to the WebSocket at a time.
-        await websocket.send_json({"type": "status", "status": "connected", "message": "Sesión web establecida; iniciando descubrimiento automático de estaciones."})
+        await websocket.send_json({"type": "status", "status": "connected", "minimumStations": min_stations, "maximumStations": max_stations,
+                                   "message": f"Sesión conectada · localización desde {min_stations} hasta {max_stations} estaciones únicas."})
         thread.start()
         sender = asyncio.create_task(send_events())
         while True:
