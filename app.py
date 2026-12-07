@@ -21,10 +21,10 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.3 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.4 (research; hosted web app)"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.3.0")
+app = FastAPI(title="SismoAnálisis Chile", version="0.4.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -70,6 +70,21 @@ class PickInput(BaseModel):
 
 
 class LocateRequest(BaseModel):
+    picks: list[PickInput] = Field(min_length=4, max_length=80)
+    model: str = "iasp91"
+
+
+class MonitorCycleRequest(BaseModel):
+    """A short polling window requested by an active browser monitor session."""
+    start: str
+    end: str
+    stations: list[StationSelection] = Field(min_length=4, max_length=6)
+    filterLow: float = Field(default=0.5, ge=0.05, le=20)
+    filterHigh: float = Field(default=10.0, ge=0.2, le=40)
+
+
+class MonitorLocateRequest(BaseModel):
+    """Experimental automatic location from unconfirmed network picks."""
     picks: list[PickInput] = Field(min_length=4, max_length=80)
     model: str = "iasp91"
 
@@ -136,7 +151,7 @@ def health():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.3"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.4"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
@@ -152,7 +167,7 @@ def health():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.3.0",
+        "version": "0.4.0",
         "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
@@ -540,6 +555,202 @@ def analyze(payload: AnalyzeRequest):
         "requestedStations": len(results),
         "note": "El MiniSEED se recortó localmente a la ventana solicitada. Las propuestas STA/LTA+AIC son candidatas no confirmadas: valida cada llegada antes de localizar. La respuesta instrumental se elimina por traza solo si el StationXML permite una corrección estable.",
     }
+
+
+def _monitor_station_cycle(station: StationSelection, start: str, end: str,
+                           filter_low: float, filter_high: float) -> dict[str, Any]:
+    """Analyze one short FDSN window; return only tentative P/S picks and QA."""
+    from obspy import read, UTCDateTime
+
+    selection_lines = []
+    for channel in station.channels:
+        location = channel.location if channel.location else "--"
+        selection_lines.append(f"{station.network} {station.station} {location} {channel.channel} {start} {end}")
+    try:
+        response = requests.post(
+            DATASELECT_URL,
+            data="\n".join(selection_lines),
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.4"},
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"No fue posible consultar FDSN DataSelect: {exc}") from exc
+    if response.status_code == 204 or not response.content:
+        raise RuntimeError("El CSN no devolvió muestras para esta ventana.")
+    if response.status_code >= 400:
+        raise RuntimeError(f"CSN HTTP {response.status_code}: {response.text[:220]}")
+    stream = read(io.BytesIO(response.content), format="MSEED")
+    if not len(stream):
+        raise RuntimeError("El registro MiniSEED está vacío.")
+    stream.trim(starttime=UTCDateTime(start), endtime=UTCDateTime(end),
+                pad=False, nearest_sample=False)
+    stream = stream.split()
+    if not len(stream):
+        raise RuntimeError("No hay muestras dentro de la ventana solicitada.")
+
+    p_candidates: list[dict[str, Any]] = []
+    s_candidates: list[dict[str, Any]] = []
+    trace_count = 0
+    peak_amplitude = 0.0
+    used_channels: list[str] = []
+    for original in stream:
+        tr = original.copy()
+        if tr.stats.npts < 8 or float(tr.stats.sampling_rate) < 2:
+            continue
+        component = str(tr.stats.channel)[-1:].upper()
+        if component not in {"Z", "N", "E", "1", "2"}:
+            continue
+        tr.detrend("demean")
+        tr.detrend("linear")
+        nyquist = float(tr.stats.sampling_rate) / 2.0
+        high = min(filter_high, nyquist * 0.85)
+        low = min(filter_low, high * 0.4)
+        if high <= low:
+            continue
+        try:
+            tr.filter("bandpass", freqmin=low, freqmax=high, corners=3, zerophase=True)
+        except Exception:
+            continue
+        data = np.asarray(tr.data, dtype=np.float64)
+        if not data.size:
+            continue
+        trace_count += 1
+        used_channels.append(str(tr.stats.channel))
+        peak_amplitude = max(peak_amplitude, float(np.nanmax(np.abs(data))))
+        candidate = detect_candidate(tr, "P" if component == "Z" else "S")
+        if candidate:
+            (p_candidates if component == "Z" else s_candidates).append(candidate)
+
+    def choose(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if not candidates:
+            return None
+        # If two horizontal components trigger, retain the earliest candidate.
+        return min(candidates, key=lambda item: item["time"])
+
+    p_pick = choose(p_candidates)
+    s_pick = choose(s_candidates)
+    picks: list[dict[str, Any]] = []
+    if p_pick:
+        picks.append({**p_pick, "network": station.network, "station": station.station,
+                      "latitude": station.latitude, "longitude": station.longitude,
+                      "elevation": station.elevation})
+    if s_pick and p_pick:
+        p_seconds = parse_utc(p_pick["time"]).timestamp()
+        s_seconds = parse_utc(s_pick["time"]).timestamp()
+        # S must follow P at the same site; this is a basic plausibility screen,
+        # not a phase classifier or an event association algorithm.
+        if 0.8 <= s_seconds - p_seconds <= 180:
+            picks.append({**s_pick, "network": station.network, "station": station.station,
+                          "latitude": station.latitude, "longitude": station.longitude,
+                          "elevation": station.elevation})
+
+    return {
+        "network": station.network,
+        "station": station.station,
+        "latitude": station.latitude,
+        "longitude": station.longitude,
+        "traceCount": trace_count,
+        "channelsUsed": sorted(set(used_channels)),
+        "peakAmplitudeCounts": peak_amplitude if trace_count else None,
+        "status": "candidate" if picks else ("quiet" if trace_count else "empty"),
+        "picks": picks,
+    }
+
+
+@app.post("/api/monitor/cycle")
+def monitor_cycle(payload: MonitorCycleRequest):
+    """Run exactly one poll cycle. The browser schedules the next cycle after this returns."""
+    start_dt, end_dt = parse_utc(payload.start), parse_utc(payload.end)
+    duration = (end_dt - start_dt).total_seconds()
+    if duration < 20 or duration > 300:
+        raise HTTPException(400, "La ventana de monitoreo debe estar entre 20 y 300 segundos.")
+    if payload.filterHigh <= payload.filterLow:
+        raise HTTPException(400, "La frecuencia superior debe ser mayor que la inferior.")
+
+    start, end = iso_utc(start_dt), iso_utc(end_dt)
+    results: list[dict[str, Any]] = []
+    # Bound concurrency and station count to keep resource and request pressure modest on Render Free.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(_monitor_station_cycle, station, start, end,
+                        payload.filterLow, payload.filterHigh)
+            for station in payload.stations
+        ]
+        for station, future in zip(payload.stations, futures):
+            try:
+                results.append(future.result(timeout=80))
+            except Exception as exc:
+                message = str(exc)[:220]
+                no_data = "no devolvió muestras" in message.lower() or "no hay muestras" in message.lower()
+                results.append({
+                    "network": station.network, "station": station.station,
+                    "latitude": station.latitude, "longitude": station.longitude,
+                    "traceCount": 0, "channelsUsed": [], "peakAmplitudeCounts": None,
+                    "status": "empty" if no_data else "error",
+                    "error": message, "picks": [],
+                })
+
+    all_picks = [pick for row in results for pick in row.get("picks", [])]
+    return {
+        "window": {"start": start, "end": end},
+        "completedAtUTC": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "requestedStations": len(results),
+        "stationsWithData": sum(1 for row in results if row["traceCount"] > 0),
+        "stationsWithCandidates": sum(1 for row in results if row["status"] == "candidate"),
+        "stationsWithErrors": sum(1 for row in results if row["status"] == "error"),
+        "picks": all_picks,
+        "stations": results,
+        "method": "STA/LTA + AIC sobre ventanas cortas; amplitudes en cuentas instrumentales",
+        "warning": "Las detecciones son candidatas experimentales. No confirman un sismo ni permiten estimar magnitud.",
+    }
+
+
+@app.post("/api/monitor/locate")
+def monitor_locate(payload: MonitorLocateRequest):
+    """Try a preliminary solution from monitor candidates; never treat it as official."""
+    if any(p.source != "auto" for p in payload.picks):
+        raise HTTPException(400, "Este cálculo admite únicamente candidatos automáticos del monitor.")
+    unique_stations = {(p.network, p.station) for p in payload.picks}
+    p_count = sum(1 for p in payload.picks if p.phase.upper() == "P")
+    s_count = sum(1 for p in payload.picks if p.phase.upper() == "S")
+    if len(unique_stations) < 4 or p_count < 4 or s_count < 1:
+        raise HTTPException(400, "Se requieren al menos 4 estaciones con fase P distribuida y al menos 1 fase S para intentar la localización automática.")
+    # Convert to internally accepted picks only for this experimental endpoint.
+    # The source remains 'auto' and the response is explicitly marked unreviewed.
+    internal_picks = []
+    for pick in payload.picks:
+        row = pick.model_dump() if hasattr(pick, "model_dump") else pick.dict()
+        row["confirmed"] = True
+        internal_picks.append(PickInput(**row))
+    result = locate_solution(internal_picks, payload.model)
+    result["automatic"] = True
+    result["reviewStatus"] = "Candidato experimental no revisado"
+    result["warning"] = (
+        "Localización automática experimental a partir de picks STA/LTA + AIC no confirmados manualmente, "
+        "con modelo global IASP91/AK135. No es una localización oficial, no debe usarse para alertas "
+        "y requiere revisión sismológica independiente."
+    )
+    result["eligibleForReview"] = bool(
+        result.get("converged")
+        and result.get("conditionNumber") is not None
+        and result.get("conditionNumber") < 1e6
+        and not result.get("depthAtSearchBoundary")
+        and (
+            (
+                result.get("quality") == "Solución preliminar: revisar"
+                and result.get("usedStations", 0) >= 4
+                and result.get("rmsSeconds", 999) <= 2.5
+                and result.get("azimuthalGapDeg", 360) <= 270
+            )
+            or (
+                result.get("quality") == "Geometría/residuales relativamente favorables"
+                and result.get("usedStations", 0) >= 6
+                and result.get("rmsSeconds", 999) <= 1.0
+                and result.get("azimuthalGapDeg", 360) <= 180
+            )
+        )
+    )
+    return result
 
 
 def locate_solution(picks: list[PickInput], model_name: str):

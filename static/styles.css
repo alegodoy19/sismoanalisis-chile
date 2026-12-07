@@ -27,3 +27,42 @@
 .model-choice select{height:29px;min-width:110px;padding:0 8px;font:600 9px var(--mono);border-radius:6px}
 .picks-actions{align-items:center}
 @media(max-width:590px){.model-choice{flex-wrap:wrap}}
+
+
+/* v0.4: low-cost, browser-session seismic monitor */
+.monitor-panel{border-color:#cbdedc;background:#fbfdfd}
+.monitor-badge{font:700 8px var(--mono);letter-spacing:.09em;padding:6px 8px;border-radius:6px}
+.monitor-badge.idle{background:#eef1f2;color:#7b8991}
+.monitor-badge.running{background:#e0f2ec;color:#23775e}
+.monitor-config{display:grid;grid-template-columns:1fr;gap:2px}
+.monitor-config label{max-width:220px}
+.monitor-window-note{font:8px var(--mono);color:#87969e;padding:1px 0 10px}
+.monitor-window-note strong{color:#526e7c}
+.monitor-buttons{display:flex;gap:8px}
+.monitor-buttons .button{flex:1}
+.monitor-metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:14px}
+.monitor-metrics>div{background:#f0f5f5;border:1px solid #e2ebeb;border-radius:8px;padding:9px 7px}
+.monitor-metrics small{display:block;font:600 7px var(--mono);letter-spacing:.08em;color:#87969e}
+.monitor-metrics strong{display:block;font:600 17px var(--mono);color:#1e5960;margin-top:5px}
+.monitor-last-run{font:8px var(--mono);color:#89979f;margin-top:9px}
+.monitor-subheading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:14px 0 7px;padding-top:11px;border-top:1px solid #e8eeee;font:600 8px var(--mono);letter-spacing:.09em;color:#87969e}
+.monitor-station-status{display:grid;gap:5px;max-height:150px;overflow:auto}
+.monitor-station-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid #edf1f2;background:#fff;border-radius:6px}
+.monitor-station-row strong{font:600 9px var(--mono);color:#355266}
+.monitor-station-pill{font:600 7px var(--mono);text-transform:uppercase;padding:4px 6px;border-radius:5px}
+.monitor-station-pill.candidate{background:#e1f2ed;color:#23775e}
+.monitor-station-pill.quiet{background:#eff2f3;color:#788992}
+.monitor-station-pill.problem{background:#f8e9e6;color:#aa6258}
+.monitor-event-list{display:grid;gap:7px;max-height:340px;overflow:auto}
+.monitor-empty{font-size:9px;line-height:1.6;color:#9aa6ad;padding:12px;border:1px dashed #dbe4e6;border-radius:7px;text-align:center}
+.monitor-event-card{padding:10px;border:1px solid #e2e9ea;border-radius:8px;background:#fff}
+.monitor-event-card.good{border-left:3px solid #39866d}
+.monitor-event-card.weak{border-left:3px solid #d19a64}
+.monitor-event-top{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.monitor-event-top strong{font:700 7px var(--mono);letter-spacing:.07em;color:#347766}
+.monitor-event-card.weak .monitor-event-top strong{color:#a27443}
+.monitor-event-top time{font:8px var(--mono);color:#9aa5ac}
+.monitor-event-coords{font:600 15px var(--mono);letter-spacing:-.04em;color:#25465a;margin-top:7px}
+.monitor-event-meta{font:8px var(--mono);line-height:1.55;color:#7c8c95;margin-top:4px}
+.monitor-disclaimer{font-size:8px;line-height:1.6;color:#9a9386;margin:10px 0 0;padding-top:9px;border-top:1px solid #eee9df}
+@media(max-width:590px){.monitor-buttons{flex-direction:column}.monitor-config label{max-width:none}.monitor-metrics strong{font-size:15px}}

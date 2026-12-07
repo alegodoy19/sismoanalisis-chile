@@ -9,6 +9,18 @@ const state = {
   map: null,
   stationLayer: null,
   solutionLayer: null,
+  monitor: {
+    running: false,
+    inFlight: false,
+    timer: null,
+    startedAt: null,
+    cycles: 0,
+    failedCycles: 0,
+    picks: [],
+    events: [],
+    attemptedBundles: new Set(),
+    lastStationRows: [],
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -79,7 +91,7 @@ function renderStationList() {
     const selected = state.selected.has(id);
     const channels = s.channels.map(c => `<span class="channel-tag">${escapeHtml(c.channel)}</span>`).join("");
     return `<label class="station-item ${selected ? "selected" : ""}">
-      <input type="checkbox" data-station-id="${escapeHtml(id)}" ${selected ? "checked" : ""}>
+      <input type="checkbox" data-station-id="${escapeHtml(id)}" ${selected ? "checked" : ""} ${state.monitor.running || state.monitor.inFlight ? "disabled" : ""}>
       <div><div class="station-code">${escapeHtml(s.network)}.${escapeHtml(s.station)}</div>
       <div class="station-meta">${Number(s.latitude).toFixed(3)}°, ${Number(s.longitude).toFixed(3)}° · ${s.channels.length} canales</div>
       <div class="channel-tags">${channels}</div></div>
@@ -104,9 +116,14 @@ function renderStationList() {
 
 function updateAnalyzeEnabled() {
   $("analyzeButton").disabled = state.selected.size === 0;
+  updateMonitorAvailability();
 }
 
 async function searchStations() {
+  if (state.monitor.running || state.monitor.inFlight) {
+    toast("Detén y espera a que termine el ciclo actual antes de cambiar el inventario.");
+    return;
+  }
   const button = $("searchStations");
   button.disabled = true;
   button.innerHTML = '<span class="button-icon">◌</span> Consultando inventario…';
@@ -160,6 +177,10 @@ function toIsoMillis(value) {
 }
 
 async function analyzeSignals() {
+  if (state.monitor.running || state.monitor.inFlight) {
+    toast("Detén y espera a que termine el monitoreo antes de iniciar un análisis manual.");
+    return;
+  }
   const selected = selectedStationsForRequest();
   if (!selected.length) return;
   const start = toIsoMillis($("startTime").value);
@@ -444,7 +465,7 @@ function hideSolution() {
   $("solutionEmpty").classList.remove("hidden");
   $("solutionValues").classList.add("hidden");
 }
-function renderSolution(data) {
+function renderSolution(data, options = {}) {
   $("solutionEmpty").classList.add("hidden");
   $("solutionValues").classList.remove("hidden");
   $("solutionCoords").textContent = `${Number(data.latitude).toFixed(4)}° / ${Number(data.longitude).toFixed(4)}°`;
@@ -471,7 +492,7 @@ function renderSolution(data) {
   }).join("");
   $("solutionWarning").textContent = `${data.warning || ""} Convergencia: ${data.converged ? "sí" : "no"}. ${data.message || ""}`;
   $("residualPanel").classList.remove("hidden");
-  $("resultsSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (options.scroll !== false) $("resultsSection").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 
@@ -547,7 +568,7 @@ function exportSolution() {
   if (!state.solution) return toast("Todavía no hay una solución para exportar.");
   const payload = {
     application: "SismoAnálisis Chile",
-    applicationVersion: "0.3.0",
+    applicationVersion: "0.4.0",
     generatedAtUTC: new Date().toISOString(),
     source: "CSN FDSN Web Services",
     timeWindowUTC: { start: $("startTime").value, end: $("endTime").value },
@@ -565,12 +586,323 @@ function exportSolution() {
   document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
 }
 
+
+function monitorSelectedStations() {
+  return selectedStationsForRequest().map((station) => {
+    const channels = station.channels.filter((channel) => {
+      const component = String(channel.channel || "").slice(-1).toUpperCase();
+      return ["Z", "N", "E", "1", "2"].includes(component);
+    });
+    const hasVertical = channels.some((channel) => String(channel.channel).slice(-1).toUpperCase() === "Z");
+    const hasHorizontal = channels.some((channel) => ["N", "E", "1", "2"].includes(String(channel.channel).slice(-1).toUpperCase()));
+    return { ...station, channels, monitorReady: hasVertical && hasHorizontal };
+  }).filter((station) => station.channels.length > 0);
+}
+
+function updateMonitorAvailability() {
+  const button = $("startMonitorButton");
+  if (!button) return;
+  const ready = monitorSelectedStations();
+  const readyCount = ready.filter((station) => station.monitorReady).length;
+  const tooMany = readyCount > 6;
+  button.disabled = state.monitor.running || state.monitor.inFlight || readyCount < 4 || tooMany;
+  if (!state.monitor.running) {
+    const message = tooMany
+      ? `Hay ${readyCount} estaciones aptas. Reduce la selección a un máximo de 6 para limitar el consumo de datos.`
+      : readyCount >= 4
+        ? `${readyCount} estaciones aptas con componente vertical y horizontal. El monitor usará hasta 6.`
+        : `Selecciona al menos 4 estaciones con canal vertical Z y horizontal N/E/1/2. Disponibles: ${readyCount}.`;
+    setStatus("monitorStatus", message, readyCount >= 4 && !tooMany ? "success" : "");
+  }
+}
+
+function setMonitorUi(running) {
+  const badge = $("monitorBadge");
+  badge.textContent = running ? "EN CURSO" : "DETENIDO";
+  badge.className = `monitor-badge ${running ? "running" : "idle"}`;
+  const readyCount = monitorSelectedStations().filter(s => s.monitorReady).length;
+  $("startMonitorButton").disabled = running || state.monitor.inFlight || readyCount < 4 || readyCount > 6;
+  $("stopMonitorButton").disabled = !running;
+  $("monitorInterval").disabled = running;
+}
+
+function startMonitor() {
+  if (state.monitor.inFlight) {
+    toast("El ciclo anterior todavía está terminando. Espera unos segundos y vuelve a iniciar.");
+    return;
+  }
+  const stations = monitorSelectedStations().filter((station) => station.monitorReady);
+  if (stations.length < 4) {
+    toast("El monitoreo automático necesita al menos 4 estaciones con componente Z y horizontal.");
+    return;
+  }
+  if (stations.length > 6) {
+    toast("Para mantener bajo el consumo de datos, selecciona como máximo 6 estaciones para el monitor.");
+    return;
+  }
+  state.monitor.running = true;
+  state.monitor.startedAt = new Date().toISOString();
+  state.monitor.cycles = 0;
+  state.monitor.failedCycles = 0;
+  state.monitor.picks = [];
+  state.monitor.events = [];
+  state.monitor.attemptedBundles.clear();
+  state.monitor.lastStationRows = [];
+  clearTimeout(state.monitor.timer);
+  $("monitorLastRun").textContent = "Última consulta: —";
+  renderMonitorHistory();
+  renderMonitorStationStatus();
+  updateMonitorMetrics();
+  setMonitorUi(true);
+  setStatus("monitorStatus", `Monitoreo iniciado con ${stations.length} estaciones. Primera consulta en curso; mantén esta pestaña abierta.`, "success");
+  runMonitorCycle();
+}
+
+function stopMonitor() {
+  state.monitor.running = false;
+  clearTimeout(state.monitor.timer);
+  state.monitor.timer = null;
+  setMonitorUi(false);
+  setStatus("monitorStatus", `Monitoreo detenido. Se completaron ${state.monitor.cycles} ciclos y se conservaron ${state.monitor.picks.length} picks candidatos en esta sesión.`, "");
+}
+
+function mergeMonitorPicks(incoming) {
+  let added = 0;
+  for (const pick of incoming || []) {
+    const when = new Date(pick.time).getTime();
+    if (!Number.isFinite(when)) continue;
+    const duplicate = state.monitor.picks.find((existing) =>
+      existing.network === pick.network && existing.station === pick.station &&
+      existing.phase === pick.phase && Math.abs(new Date(existing.time).getTime() - when) <= 4_000
+    );
+    if (duplicate) {
+      if (Number(pick.score || 0) > Number(duplicate.score || 0)) Object.assign(duplicate, pick);
+      continue;
+    }
+    state.monitor.picks.push({ ...pick, confirmed: false });
+    added++;
+  }
+  const cutoff = Date.now() - 8 * 60 * 1000;
+  state.monitor.picks = state.monitor.picks
+    .filter((pick) => new Date(pick.time).getTime() >= cutoff)
+    .sort((a, b) => new Date(a.time) - new Date(b.time));
+  return added;
+}
+
+function monitorBundleCandidates() {
+  const recent = state.monitor.picks.filter((pick) => Date.now() - new Date(pick.time).getTime() <= 5 * 60 * 1000);
+  const bundles = [];
+  const pPicks = recent.filter((pick) => pick.phase === "P");
+  for (const anchor of pPicks) {
+    const anchorTime = new Date(anchor.time).getTime();
+    const bundleWindow = recent.filter((pick) => {
+      const t = new Date(pick.time).getTime();
+      return t >= anchorTime - 25_000 && t <= anchorTime + 155_000;
+    });
+    const byStation = new Map();
+    for (const pick of bundleWindow) {
+      const key = `${pick.network}.${pick.station}`;
+      if (!byStation.has(key)) byStation.set(key, { P: [], S: [] });
+      byStation.get(key)[pick.phase].push(pick);
+    }
+    const chosen = [];
+    for (const phases of byStation.values()) {
+      const pList = phases.P.sort((a, b) =>
+        Math.abs(new Date(a.time).getTime() - anchorTime) - Math.abs(new Date(b.time).getTime() - anchorTime));
+      const pPick = pList[0];
+      if (pPick) chosen.push(pPick);
+      if (pPick) {
+        const pTime = new Date(pPick.time).getTime();
+        const sPick = phases.S
+          .filter((candidate) => {
+            const delta = (new Date(candidate.time).getTime() - pTime) / 1000;
+            return delta >= 0.8 && delta <= 180;
+          })
+          .sort((a, b) => Number(b.score || 0) - Number(a.score || 0))[0];
+        if (sPick) chosen.push(sPick);
+      }
+    }
+    const picks = chosen;
+    const pStations = new Set(picks.filter(p => p.phase === "P").map(p => `${p.network}.${p.station}`));
+    const sStations = new Set(picks.filter(p => p.phase === "S").map(p => `${p.network}.${p.station}`));
+    if (pStations.size < 4 || sStations.size < 1 || new Set(picks.map(p => `${p.network}.${p.station}`)).size < 4) continue;
+    const signature = picks.map(p => `${p.network}.${p.station}.${p.phase}:${Math.round(new Date(p.time).getTime()/5000)}`).sort().join("|");
+    if (!state.monitor.attemptedBundles.has(signature)) {
+      bundles.push({ picks, signature, score: pStations.size * 3 + sStations.size + picks.length / 100 });
+    }
+  }
+  return bundles.sort((a, b) => b.score - a.score);
+}
+
+async function tryAutomaticLocation() {
+  const candidates = monitorBundleCandidates();
+  if (!candidates.length) return;
+  // One inversion attempt per cycle avoids overloading the free instance.
+  const bundle = candidates[0];
+  state.monitor.attemptedBundles.add(bundle.signature);
+  const response = await fetch(`${API}/api/monitor/locate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ picks: bundle.picks, model: $("velocityModel").value }),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "No se pudo intentar la localización automática.");
+  const event = {
+    id: `EV-${Date.now()}-${state.monitor.events.length + 1}`,
+    detectedAt: new Date().toISOString(),
+    status: data.eligibleForReview ? "preliminar" : "revision",
+    solution: data,
+    picks: bundle.picks,
+    stationCount: data.usedStations,
+  };
+  state.monitor.events.unshift(event);
+  state.monitor.events = state.monitor.events.slice(0, 30);
+  renderMonitorHistory();
+  updateMonitorMetrics();
+  if (data.eligibleForReview) {
+    state.solution = data;
+    renderSolution(data, { scroll: false });
+    renderMap();
+    toast("Se obtuvo una solución hipocentral automática preliminar. Requiere revisión.");
+  } else {
+    toast("Hay un candidato de evento, pero la solución no superó los controles mínimos de calidad.");
+  }
+}
+
+async function runMonitorCycle() {
+  if (!state.monitor.running || state.monitor.inFlight) return;
+  const cycleStartedAt = Date.now();
+  state.monitor.inFlight = true;
+  const stations = monitorSelectedStations().filter((station) => station.monitorReady).slice(0, 6)
+    .map(({ monitorReady, ...station }) => station);
+  if (stations.length < 4 || stations.length > 6) {
+    state.monitor.inFlight = false;
+    stopMonitor();
+    setStatus("monitorStatus", "Monitoreo detenido: se requieren entre 4 y 6 estaciones aptas.", "error");
+    return;
+  }
+  const intervalSeconds = Number($("monitorInterval").value || 120);
+  const end = new Date(Date.now() - 20_000);
+  const start = new Date(end.getTime() - 120_000);
+  const startIso = start.toISOString();
+  const endIso = end.toISOString();
+  setStatus("monitorStatus", `Ciclo ${state.monitor.cycles + 1}: consultando ${stations.length} estaciones · ${fmtTime(startIso)} a ${fmtTime(endIso)}.`, "");
+  try {
+    const response = await fetch(`${API}/api/monitor/cycle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        start: startIso, end: endIso, stations,
+        filterLow: Number($("filterLow").value),
+        filterHigh: Number($("filterHigh").value),
+      }),
+      cache: "no-store",
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "Falló el ciclo de monitoreo.");
+    state.monitor.cycles++;
+    state.monitor.lastStationRows = data.stations || [];
+    const added = mergeMonitorPicks(data.picks || []);
+    const errors = Number(data.stationsWithErrors || 0);
+    updateMonitorMetrics();
+    renderMonitorStationStatus();
+    setStatus("monitorStatus", `${data.stationsWithData}/${data.requestedStations} estaciones con datos · ${data.stationsWithCandidates} con candidatos · ${added} nuevas llegadas agregadas. ${data.warning || ""}`, errors ? "error" : "success");
+    renderMonitorHistory();
+    if (added > 0) {
+      try { await tryAutomaticLocation(); }
+      catch (error) { setStatus("monitorStatus", `Ciclo completado, pero falló la inversión automática: ${error.message}`, "error"); }
+    }
+  } catch (error) {
+    state.monitor.failedCycles++;
+    setStatus("monitorStatus", `Error de consulta: ${error.message}. Se reintentará en el siguiente ciclo.`, "error");
+  } finally {
+    state.monitor.inFlight = false;
+    $("monitorLastRun").textContent = `Última consulta: ${new Date().toLocaleString("es-CL")} · UTC ${new Date().toISOString().slice(11,19)}`;
+    if (state.monitor.running) {
+      const remainingDelay = Math.max(0, intervalSeconds * 1000 - (Date.now() - cycleStartedAt));
+      state.monitor.timer = setTimeout(runMonitorCycle, remainingDelay);
+    } else {
+      updateMonitorAvailability();
+    }
+  }
+}
+
+function updateMonitorMetrics() {
+  $("monitorCycleCount").textContent = String(state.monitor.cycles);
+  $("monitorPickCount").textContent = String(state.monitor.picks.length);
+  $("monitorEventCount").textContent = String(state.monitor.events.length);
+}
+
+function renderMonitorStationStatus() {
+  const rows = state.monitor.lastStationRows || [];
+  $("monitorStationCount").textContent = `${rows.filter(r => r.status !== "error" && r.status !== "empty").length} con datos`;
+  if (!rows.length) {
+    $("monitorStationStatus").textContent = "Todavía no hay consultas.";
+    return;
+  }
+  $("monitorStationStatus").innerHTML = rows.map((row) => {
+    const status = row.status === "candidate" ? "candidato" : row.status === "quiet" ? "sin disparo" : row.status === "empty" ? "sin datos" : "error";
+    const cls = row.status === "candidate" ? "candidate" : row.status === "error" || row.status === "empty" ? "problem" : "quiet";
+    return `<div class="monitor-station-row"><strong>${escapeHtml(row.network)}.${escapeHtml(row.station)}</strong><span class="monitor-station-pill ${cls}">${status}</span></div>`;
+  }).join("");
+}
+
+function renderMonitorHistory() {
+  const host = $("monitorEventList");
+  if (!state.monitor.events.length) {
+    host.innerHTML = '<div class="monitor-empty">Sin soluciones candidatas todavía. El detector necesita llegadas compatibles en varias estaciones.</div>';
+    return;
+  }
+  host.innerHTML = state.monitor.events.map((event) => {
+    const solution = event.solution;
+    const prelim = event.status === "preliminar";
+    const statusText = prelim ? "PRELIMINAR · REVISAR" : "CALIDAD INSUFICIENTE";
+    return `<article class="monitor-event-card ${prelim ? "good" : "weak"}">
+      <div class="monitor-event-top"><strong>${statusText}</strong><time>${escapeHtml(new Date(event.detectedAt).toLocaleTimeString("es-CL"))}</time></div>
+      <div class="monitor-event-coords">${Number(solution.latitude).toFixed(4)}° · ${Number(solution.longitude).toFixed(4)}°</div>
+      <div class="monitor-event-meta">Prof. ${Number(solution.depthKm).toFixed(1)} km · ${event.stationCount} estaciones · RMS ${Number(solution.rmsSeconds).toFixed(2)} s · GAP ${Number(solution.azimuthalGapDeg).toFixed(0)}°</div>
+      <div class="monitor-event-meta">Origen UTC: ${escapeHtml(fmtTime(solution.originTime))}</div>
+    </article>`;
+  }).join("");
+}
+
+function exportMonitorHistory() {
+  const payload = {
+    application: "SismoAnálisis Chile",
+    version: "0.4.0",
+    exportDateUTC: new Date().toISOString(),
+    monitoring: {
+      startedAtUTC: state.monitor.startedAt,
+      runningAtExport: state.monitor.running,
+      completedCycles: state.monitor.cycles,
+      failedCycles: state.monitor.failedCycles,
+      intervalSeconds: Number($("monitorInterval").value),
+      windowSeconds: 120,
+      dataDelaySeconds: 20,
+      source: "CSN FDSN DataSelect",
+    },
+    picks: state.monitor.picks,
+    events: state.monitor.events,
+    latestStationStatus: state.monitor.lastStationRows,
+    warning: "Candidatos experimentales STA/LTA + AIC y localizaciones preliminares no oficiales. No usar para alertas ni como catálogo definitivo.",
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `sismoanalisis-monitor-${new Date().toISOString().slice(0,10)}.json`;
+  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+}
+
 $("searchStations").addEventListener("click", searchStations);
 $("analyzeButton").addEventListener("click", analyzeSignals);
 $("locateButton").addEventListener("click", calculateLocation);
 $("pickP").addEventListener("click", () => selectPhase("P"));
 $("pickS").addEventListener("click", () => selectPhase("S"));
 $("exportButton").addEventListener("click", exportSolution);
+$("startMonitorButton").addEventListener("click", startMonitor);
+$("stopMonitorButton").addEventListener("click", stopMonitor);
+$("exportMonitorButton").addEventListener("click", exportMonitorHistory);
 
 setDefaultTimes();
 initMap();

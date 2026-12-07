@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#0b1825">
-  <meta name="description" content="Análisis sismológico semiautomático con datos de estaciones del CSN de Chile.">
+  <meta name="description" content="Monitoreo automático experimental de señales sísmicas de estaciones del CSN de Chile.">
   <title>SismoAnálisis Chile</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -31,18 +31,19 @@
     <main class="workspace">
       <section class="intro-row">
         <div>
-          <div class="eyebrow">ANÁLISIS SEMIAUTOMÁTICO <span class="eyebrow-line"></span> V0.3</div>
+          <div class="eyebrow">MONITOREO Y ANÁLISIS EXPERIMENTAL <span class="eyebrow-line"></span> V0.4</div>
           <h1>De la señal al <em>hipocentro.</em></h1>
-          <p class="intro-copy">Consulta estaciones reales del CSN, revisa sus formas de onda y construye una solución preliminar con fases verificables.</p>
+          <p class="intro-copy">Monitorea estaciones seleccionadas por ciclos, detecta candidatos de fase y calcula soluciones hipocentrales experimentales cuando existe cobertura suficiente.</p>
         </div>
         <div class="time-chip"><span class="pulse-dot"></span><div><small>RELOJ UTC</small><strong id="utcClock">--:--:--</strong></div></div>
       </section>
 
       <section class="pipeline" aria-label="Flujo de análisis">
         <div class="pipeline-step active"><b>01</b><span>Estaciones</span></div><div class="pipeline-connector"></div>
-        <div class="pipeline-step"><b>02</b><span>Señales</span></div><div class="pipeline-connector"></div>
-        <div class="pipeline-step"><b>03</b><span>Fases P / S</span></div><div class="pipeline-connector"></div>
-        <div class="pipeline-step"><b>04</b><span>Hipocentro</span></div>
+        <div class="pipeline-step"><b>02</b><span>Monitor</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>03</b><span>Señales</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>04</b><span>Fases P / S</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>05</b><span>Hipocentro</span></div>
       </section>
 
       <div class="main-grid">
@@ -85,12 +86,46 @@
             <button id="analyzeButton" class="button primary full" disabled><span class="button-icon">⌁</span> Descargar y analizar <span class="button-arrow">→</span></button>
             <div id="analysisStatus" class="inline-status">Selecciona estaciones para habilitar el análisis.</div>
           </section>
+
+          <section class="panel monitor-panel">
+            <div class="panel-heading">
+              <div><span class="section-index">03 / ADQUISICIÓN POR SESIÓN</span><h2>Monitoreo automático</h2></div>
+              <span id="monitorBadge" class="monitor-badge idle">DETENIDO</span>
+            </div>
+            <p class="panel-help">Consulta ventanas cortas de datos FDSN mientras esta página permanece abierta. Para un primer ensayo, selecciona 4–6 estaciones distribuidas geográficamente, con canales verticales y horizontales.</p>
+            <div class="monitor-config">
+              <label>Frecuencia de los ciclos
+                <select id="monitorInterval">
+                  <option value="60">Cada 60 segundos</option>
+                  <option value="90">Cada 90 segundos</option>
+                  <option value="120" selected>Cada 120 segundos</option>
+                </select>
+              </label>
+              <div class="monitor-window-note"><strong>Ventana:</strong> 120 s · <strong>Retardo:</strong> 20 s · <strong>Máximo:</strong> 6 estaciones</div>
+            </div>
+            <div class="monitor-buttons">
+              <button id="startMonitorButton" class="button primary" disabled><span class="button-icon">▶</span> Iniciar monitoreo</button>
+              <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
+            </div>
+            <div id="monitorStatus" class="inline-status" role="status">Busca estaciones y selecciona entre 4 y 6 aptas para habilitar el monitoreo automático.</div>
+            <div class="monitor-metrics">
+              <div><small>CICLOS</small><strong id="monitorCycleCount">0</strong></div>
+              <div><small>PICKS CANDIDATOS</small><strong id="monitorPickCount">0</strong></div>
+              <div><small>INTENTOS</small><strong id="monitorEventCount">0</strong></div>
+            </div>
+            <div class="monitor-last-run" id="monitorLastRun">Última consulta: —</div>
+            <div class="monitor-subheading"><span>ESTADO DE ESTACIONES</span><span id="monitorStationCount">0 con datos</span></div>
+            <div id="monitorStationStatus" class="monitor-station-status">Todavía no hay consultas.</div>
+            <div class="monitor-subheading"><span>EVENTOS / CANDIDATOS</span><button id="exportMonitorButton" class="button outline small" type="button">Exportar historial ↗</button></div>
+            <div id="monitorEventList" class="monitor-event-list"><div class="monitor-empty">El historial de esta sesión aparecerá aquí.</div></div>
+            <p class="monitor-disclaimer">Experimental · amplitudes en cuentas instrumentales · sin magnitud · no es alerta temprana ni servicio oficial. Los resultados se conservan en esta sesión y pueden exportarse.</p>
+          </section>
         </aside>
 
         <section class="analysis-column">
           <section class="panel waveform-panel">
             <div class="panel-heading waveform-heading">
-              <div><span class="section-index">03 / FORMAS DE ONDA</span><h2>Monitor de señales</h2></div>
+              <div><span class="section-index">04 / FORMAS DE ONDA</span><h2>Monitor de señales</h2></div>
               <div class="waveform-tools"><span id="traceCounter" class="counter-pill">0 trazas</span><span id="unitBadge" class="unit-pill">SIN DATOS</span></div>
             </div>
             <div class="wave-legend"><span><i class="legend-z"></i>Vertical Z</span><span><i class="legend-n"></i>Horizontal N / 1</span><span><i class="legend-e"></i>Horizontal E / 2</span><span class="legend-hint">Haz clic en una traza para marcar la fase activa.</span></div>
@@ -108,7 +143,7 @@
 
           <section class="panel picks-panel">
             <div class="panel-heading">
-              <div><span class="section-index">04 / CONTROL DE FASES</span><h2>Revisión de llegadas</h2></div>
+              <div><span class="section-index">05 / CONTROL DE FASES</span><h2>Revisión de llegadas</h2></div>
               <span id="pickCount" class="counter-pill">0 marcas</span>
             </div>
             <p class="panel-help">STA/LTA + AIC propone candidatos. Confirma cada llegada tras revisarla; solo las marcas validadas entran en la localización.</p>
@@ -133,7 +168,7 @@
           <section class="results-grid" id="resultsSection">
             <div class="panel solution-panel">
               <div class="panel-heading">
-                <div><span class="section-index">05 / INVERSIÓN</span><h2>Solución preliminar</h2></div>
+                <div><span class="section-index">06 / INVERSIÓN</span><h2>Solución preliminar</h2></div>
                 <span class="result-mark">◎</span>
               </div>
               <div id="solutionEmpty" class="solution-empty"><span>◎</span><p>La solución hipocentral aparecerá aquí después de calcularla con las fases revisadas.</p></div>
@@ -146,28 +181,28 @@
               </div>
             </div>
             <div class="panel magnitude-panel">
-              <div class="panel-heading"><div><span class="section-index">06 / MAGNITUD</span><h2>Estimación ML</h2></div><span class="lock-symbol">▣</span></div>
+              <div class="panel-heading"><div><span class="section-index">07 / MAGNITUD</span><h2>Estimación ML</h2></div><span class="lock-symbol">▣</span></div>
               <div class="magnitude-unavailable"><div class="lock-ring">—</div><strong>Calibración pendiente</strong><p>El método descrito por el CSN simula Wood–Anderson (período libre 0,8 s), utiliza estaciones a menos de 600 km y promedia las amplitudes máximas P/S. Aún falta validar la implementación numérica para Chile.</p><a href="https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/" target="_blank" rel="noopener">Consultar metodología CSN ↗</a></div>
               <div class="magnitude-footer">No se mostrará una magnitud no validada.</div>
             </div>
           </section>
 
           <section class="panel map-panel">
-            <div class="panel-heading"><div><span class="section-index">08 / CONTEXTO ESPACIAL</span><h2>Red sísmica y epicentro</h2></div><span class="mini-icon">⌖</span></div>
+            <div class="panel-heading"><div><span class="section-index">09 / CONTEXTO ESPACIAL</span><h2>Red sísmica y epicentro</h2></div><span class="mini-icon">⌖</span></div>
             <p class="panel-help">Estaciones del inventario consultado. Cuando exista una solución, se mostrará el epicentro estimado y su geometría de observación.</p>
             <div id="networkMap" class="network-map"><div class="map-fallback">El mapa requiere conexión a Internet para cargar la cartografía base.</div></div>
             <div class="map-legend"><span><i class="map-dot station-dot"></i>Estaciones</span><span><i class="map-dot epicenter-dot"></i>Epicentro estimado</span><span><i class="map-line"></i>Distancias a estaciones utilizadas</span></div>
           </section>
 
           <section id="residualPanel" class="panel residual-panel hidden">
-            <div class="panel-heading"><div><span class="section-index">07 / CONTROL DE CALIDAD</span><h2>Residuales por estación</h2></div><button id="exportButton" class="button outline small">Exportar JSON ↗</button></div>
+            <div class="panel-heading"><div><span class="section-index">08 / CONTROL DE CALIDAD</span><h2>Residuales por estación</h2></div><button id="exportButton" class="button outline small">Exportar JSON ↗</button></div>
             <div class="table-wrap"><table class="residual-table"><thead><tr><th>ESTACIÓN</th><th>FASE</th><th>RESIDUAL</th><th>DISTANCIA</th><th>PROCEDENCIA</th></tr></thead><tbody id="residualBody"></tbody></table></div>
             <div id="solutionWarning" class="warning-note"></div>
           </section>
         </section>
       </div>
 
-      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Herramienta experimental de investigación · v0.3 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
+      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Herramienta experimental de investigación · v0.4 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
     </main>
   </div>
   <div id="toast" class="toast" role="status"></div>
