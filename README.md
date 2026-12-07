@@ -1,8 +1,8 @@
-# SismoAnálisis Chile — Web App v0.5
+# SismoAnálisis Chile — Web App v0.6
 
 Monitor sismológico web de investigación para Chile. No requiere instalar Python ni ObsPy en el computador del usuario. El procesamiento se ejecuta en Render y el navegador muestra el estado, las estaciones, las señales recientes, las detecciones y las soluciones preliminares.
 
-## Qué cambia en v0.5
+## Base automática de la v0.5
 
 - Descubre automáticamente estaciones y canales del CSN en el dominio geográfico chileno (17–57° S; 66–80° O).
 - Lee el monitor público de SeedLink del CSN para intentar identificar estaciones con latencia reciente y lo cruza con el inventario FDSN.
@@ -24,7 +24,7 @@ Si el CSN utiliza otro host/puerto o restringe clientes externos, Render probar�
 - Runtime: Python 3
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app:app --host 0.0.0.0 --port $PORT`
-- Health check path: `/api/health`
+- Health check path: `/api/ready` (consulta local rápida, sin depender del CSN)
 - WebSocket: `/ws/monitor`
 
 El `render.yaml` incluye variables iniciales. No necesitas crear un nuevo servicio: sube el contenido de esta carpeta al repositorio actual y Render desplegará el commit.
@@ -34,10 +34,10 @@ El `render.yaml` incluye variables iniciales. No necesitas crear un nuevo servic
 1. Abre la aplicación y pulsa **Iniciar monitor nacional**. No hay que escoger estaciones.
 2. El servidor consulta el inventario, intenta identificar estaciones recientes y prueba SeedLink.
 3. Si SeedLink conecta, la interfaz mostrará `SEEDLINK · FLUJO CONTINUO` y comenzarán a recibirse paquetes MiniSEED.
-4. Si SeedLink no conecta, la interfaz mostrará `FDSN · VENTANAS AUTOMÁTICAS` y hará consultas automáticas por ventanas a una muestra geográficamente distribuida de hasta 20 estaciones.
+4. Si SeedLink no conecta, la interfaz mostrará `FDSN · VENTANAS AUTOMÁTICAS` y hará consultas automáticas por ventanas a una muestra geográficamente distribuida de hasta 12 estaciones.
 5. Revisa el panel de actividad, trazas, candidatos P/S y eventos preliminares. Exporta el historial JSON.
 
-El respaldo FDSN está acotado para reducir consumo: 20 estaciones por ciclo, ventanas de 55 s y un intervalo objetivo de 35 s. Si las respuestas tardan más, los ciclos se espacian para no solaparse.
+El respaldo FDSN está acotado para reducir consumo: 12 estaciones por ciclo, ventanas de 70 s y un intervalo objetivo de 60 s. Si las respuestas tardan más, los ciclos se espacian para no solaparse.
 
 ## Límites y calidad científica
 
@@ -52,7 +52,8 @@ El respaldo FDSN está acotado para reducir consumo: 20 estaciones por ciclo, ve
 
 ## Endpoints
 
-- `GET /api/health` — estado del backend y servicios FDSN.
+- `GET /api/ready` y `/api/health` — estado local rápido; no esperan al CSN.
+- `GET /api/health/sources` — diagnóstico opcional de conectividad FDSN (no se usa en los health checks).
 - `GET /api/monitor/config` — parámetros efectivos del motor automático.
 - `GET /api/stations` — consulta manual de inventario.
 - `POST /api/analyze` — análisis manual de ventanas MiniSEED.
@@ -70,3 +71,17 @@ El respaldo FDSN está acotado para reducir consumo: 20 estaciones por ciclo, ve
 - Documentación de SeedLink: https://fdsn-docs.readthedocs.io/projects/seedlink/en/stable/protocol.html
 - Render WebSockets: https://render.com/docs/websocket
 - Render Free: https://render.com/docs/free
+
+
+## Mejoras v0.6 — mapa nacional y arranque más rápido
+
+- El mapa de Chile es ahora la vista principal; eventos, estaciones, estado de adquisición y señales recientes aparecen en paneles laterales.
+- Los eventos de la lista se pueden enfocar directamente en el mapa; los marcadores distinguen estaciones que reciben datos, estaciones reportadas activas e inactivas.
+- El mapa no reajusta automáticamente el zoom en cada paquete recibido.
+- El inventario de estaciones se solicita en formato FDSN `text` compacto en vez de descargar StationXML completo; se mantiene un fallback XML por compatibilidad.
+- Inventario y latencias SeedLink se consultan en paralelo y el resultado se cachea por 15 minutos.
+- Para reducir tiempo de suscripción y carga de CPU, el límite por defecto pasa a 28 estaciones SeedLink y 12 estaciones en respaldo FDSN, seleccionando un componente vertical y uno horizontal por estación para el respaldo.
+- La prueba inicial TCP SeedLink se reduce a 3,5 s antes de activar el respaldo FDSN.
+- Render utiliza `/api/ready` como health check local, sin esperar respuestas de los servidores externos del CSN.
+
+Estos ajustes reducen operaciones y retrasos, pero la primera consulta al CSN puede seguir tardando según la disponibilidad del servicio. Render Free también puede presentar cold starts tras inactividad.

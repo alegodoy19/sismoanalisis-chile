@@ -22,6 +22,9 @@ const state = {
     traces: new Map(),
     cycles: 0,
     lastReceived: null,
+    mapHasFit: false,
+    focusStation: null,
+    lastMapRender: 0,
   },
 };
 
@@ -55,19 +58,12 @@ function updateClock() {
 async function checkHealth() {
   const badge = $("connectionBadge");
   try {
-    const r = await fetch(`${API}/api/health`, { cache: "no-store" });
+    const r = await fetch(`${API}/api/ready`, { cache: "no-store" });
     if (!r.ok) throw new Error("Servidor web no disponible");
     const data = await r.json();
-    if (data.csnConnected) {
-      badge.className = "connection-badge online";
-      badge.querySelector("span").textContent = "CSN · servicios FDSN activos";
-      setStatus("stationSearchStatus", "Servidor CSN accesible. Inventario y descarga se consultarán en cada operación.", "success");
-    } else {
-      badge.className = "connection-badge offline";
-      badge.querySelector("span").textContent = "CSN · sin conexión verificada";
-      const failed = Object.entries(data.services || {}).filter(([,v]) => !v.ok).map(([k,v]) => `${k}: ${v.error || "sin respuesta"}`).join(" · ");
-      setStatus("stationSearchStatus", `La aplicación local funciona, pero no pudo verificar los servicios del CSN. ${failed}`, "error");
-    }
+    badge.className = "connection-badge online";
+    badge.querySelector("span").textContent = "SISTEMA DISPONIBLE";
+    setStatus("stationSearchStatus", "Servidor listo. La conexión con el CSN se comprobará al iniciar el monitor.", "success");
     $("waveformSource").textContent = "Fuente: CSN · FDSN Dataselect · UTC";
     return data;
   } catch (error) {
@@ -500,77 +496,131 @@ function renderSolution(data, options = {}) {
 
 function initMap() {
   if (!window.L || !$("networkMap")) return;
-  const host = $("networkMap");
   if (state.map) return;
-  if (!window.L) {
-    host.innerHTML = '<div class="map-fallback">No se pudo cargar Leaflet. Las consultas y cálculos siguen disponibles; el mapa requiere conexión a Internet.</div>';
-    return;
-  }
-  state.map = L.map(host, { scrollWheelZoom: true, preferCanvas: true }).setView([-35.5, -71.0], 4);
+  state.map = L.map("networkMap", {
+    scrollWheelZoom: true,
+    preferCanvas: true,
+    zoomControl: true,
+    minZoom: 3,
+    maxZoom: 11,
+    maxBounds: [[-58.5, -83.5], [-15.0, -63.5]],
+    maxBoundsViscosity: 0.78,
+  }).setView([-36.2, -71.1], 4.35);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     maxZoom: 13,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
   }).addTo(state.map);
   state.stationLayer = L.layerGroup().addTo(state.map);
   state.solutionLayer = L.layerGroup().addTo(state.map);
-  setTimeout(() => state.map?.invalidateSize(), 100);
+  setTimeout(() => state.map?.invalidateSize(), 180);
 }
 
-function renderMap() {
+function renderMap(forceFit = false) {
   const host = $("networkMap");
   if (!host) return;
   if (!window.L) {
-    host.innerHTML = '<div class="map-fallback">La cartografía no está disponible sin conexión. Puedes seguir utilizando las formas de onda y la inversión.</div>';
+    host.innerHTML = '<div class="map-fallback">La cartografía no está disponible. La consulta y el análisis siguen disponibles.</div>';
     return;
   }
   initMap();
   if (!state.map) return;
   state.stationLayer.clearLayers();
   state.solutionLayer.clearLayers();
-  const sourceStations = state.stations.length ? state.stations : state.analyses;
-  const selectedIds = state.selected;
+  const sourceStations = state.monitor.stations.length ? state.monitor.stations : (state.stations.length ? state.stations : state.analyses);
   const bounds = [];
+  const now = Date.now();
   sourceStations.forEach((station) => {
     const lat = Number(station.latitude), lon = Number(station.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
     const id = stationId(station);
-    const selected = selectedIds.has(id) || state.analyses.some(a => stationId(a) === id);
+    const live = state.monitor.stationState.get(id);
+    const receivedAt = live?.lastTrace ? new Date(live.lastTrace).getTime() : 0;
+    const receiving = receivedAt && now - receivedAt < 120000;
+    const reportedActive = station.status === "activo" && Number(station.latencySeconds) <= 180;
+    const color = receiving ? "#28c78b" : reportedActive ? "#f4bc52" : "#7f909d";
     const marker = L.circleMarker([lat, lon], {
-      radius: selected ? 5 : 3,
-      color: selected ? "#087f83" : "#8798a4",
-      fillColor: selected ? "#0a9694" : "#a9b8c0",
-      fillOpacity: selected ? 0.9 : 0.55,
-      weight: 1,
-    }).bindPopup(`<strong>${escapeHtml(id)}</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>${(station.channels || []).length} canales${selected ? " · seleccionada" : ""}`);
+      radius: receiving ? 6 : reportedActive ? 5 : 3.5,
+      color: color,
+      fillColor: color,
+      fillOpacity: receiving ? 0.95 : reportedActive ? 0.78 : 0.55,
+      weight: receiving ? 2 : 1,
+    }).bindPopup(`<div class="map-popup"><strong>${escapeHtml(id)}</strong><br>${lat.toFixed(3)}°, ${lon.toFixed(3)}°<br>${receiving ? `Recibiendo ${escapeHtml(live.channel || "datos")}` : reportedActive ? `Reportada activa · ${Math.round(station.latencySeconds)} s` : "Sin recepción reciente"}<br><span>${(station.channels || []).map(c => escapeHtml(c.channel)).join(" · ")}</span></div>`);
+    marker.on("click", () => {
+      state.monitor.focusStation = id;
+      renderMonitorTraces();
+    });
     marker.addTo(state.stationLayer);
     bounds.push([lat, lon]);
   });
-  if (state.solution) {
+
+  // Draw recent automatically associated epicentres; a single event never hides another.
+  const events = state.monitor.events || [];
+  events.forEach((event, index) => {
+    const sol = event.solution || {};
+    const lat = Number(sol.latitude), lon = Number(sol.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const ageMs = Math.max(0, now - new Date(event.detectedAt || Date.now()).getTime());
+    if (ageMs < 180000) {
+      L.circle([lat, lon], {
+        radius: 18000 + Math.min(ageMs / 1000, 180) * 120,
+        color: "#e87963", weight: 1, opacity: 0.5, fillOpacity: 0.035,
+      }).addTo(state.solutionLayer);
+    }
+    L.circleMarker([lat, lon], {
+      radius: index === 0 ? 9 : 6,
+      color: "#fff0df", weight: 2,
+      fillColor: index === 0 ? "#ef795f" : "#c76c57",
+      fillOpacity: 0.95,
+    }).bindPopup(`<strong>Evento preliminar</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>Profundidad: ${Number(sol.depthKm).toFixed(1)} km<br>${event.stationCount || 0} estaciones · RMS ${Number(sol.rmsSeconds).toFixed(2)} s`)
+      .addTo(state.solutionLayer);
+    bounds.push([lat, lon]);
+  });
+
+  if (state.solution && !events.length) {
     const lat = Number(state.solution.latitude), lon = Number(state.solution.longitude);
     if (Number.isFinite(lat) && Number.isFinite(lon)) {
-      L.marker([lat, lon], { title: "Epicentro estimado" })
-        .bindPopup(`<strong>Epicentro preliminar</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>Profundidad: ${Number(state.solution.depthKm).toFixed(1)} km`)
+      L.circleMarker([lat, lon], { radius: 8, color: "#fff", weight: 2, fillColor: "#e87963", fillOpacity: 0.95 })
+        .bindPopup(`<strong>Epicentro estimado</strong><br>${lat.toFixed(4)}°, ${lon.toFixed(4)}°<br>Profundidad: ${Number(state.solution.depthKm).toFixed(1)} km`)
         .addTo(state.solutionLayer);
       bounds.push([lat, lon]);
-      (state.solution.stationGeometry || []).forEach((station) => {
-        const source = sourceStations.find(s => stationId(s) === `${station.network}.${station.station}`)
-          || state.analyses.find(s => stationId(s) === `${station.network}.${station.station}`);
-        if (!source) return;
-        L.polyline([[lat, lon], [source.latitude, source.longitude]], {
-          color: "#b07a4d", weight: 1, opacity: 0.55, dashArray: "4 5",
-        }).addTo(state.solutionLayer);
-      });
     }
   }
-  if (bounds.length) state.map.fitBounds(bounds, { padding: [24,24], maxZoom: 6 });
-  setTimeout(() => state.map?.invalidateSize(), 80);
+  if ((forceFit || !state.monitor.mapHasFit) && bounds.length) {
+    state.map.fitBounds(bounds, { padding: [32, 32], maxZoom: 5.4 });
+    state.monitor.mapHasFit = true;
+  }
+  setTimeout(() => state.map?.invalidateSize(), 60);
+}
+
+function focusMapOnEvent(eventId) {
+  const event = state.monitor.events.find(row => row.id === eventId);
+  if (!event || !state.map) return;
+  const sol = event.solution || {};
+  const lat = Number(sol.latitude), lon = Number(sol.longitude);
+  if (Number.isFinite(lat) && Number.isFinite(lon)) {
+    state.map.flyTo([lat, lon], 6, { duration: 0.85 });
+    renderMap();
+  }
+}
+
+function centerChile() {
+  if (!state.map) return;
+  state.map.flyTo([-36.2, -71.1], 4.35, { duration: 0.8 });
+}
+
+function toggleMapFullscreen() {
+  const host = $("networkMap")?.closest(".map-stage");
+  if (!host) return;
+  if (!document.fullscreenElement) host.requestFullscreen?.();
+  else document.exitFullscreen?.();
+  setTimeout(() => state.map?.invalidateSize(), 250);
 }
 
 function exportSolution() {
   if (!state.solution) return toast("Todavía no hay una solución para exportar.");
   const payload = {
     application: "SismoAnálisis Chile",
-    applicationVersion: "0.5.0",
+    applicationVersion: "0.6.0",
     generatedAtUTC: new Date().toISOString(),
     source: "CSN FDSN Web Services",
     timeWindowUTC: { start: $("startTime").value, end: $("endTime").value },
@@ -621,6 +671,10 @@ function startMonitor() {
   state.monitor.traces.clear();
   state.monitor.cycles = 0;
   state.monitor.lastReceived = null;
+  state.monitor.mapHasFit = false;
+  state.monitor.focusStation = null;
+  centerChile();
+  renderMap();
   renderMonitorHistory();
   renderMonitorStationStatus();
   renderMonitorTraces();
@@ -628,7 +682,8 @@ function startMonitor() {
   setMonitorUi(true);
   $("monitorModeBadge").textContent = "CONECTANDO";
   $("monitorModeBadge").className = "monitor-mode-badge pending";
-  setStatus("monitorStatus", "Abriendo sesión en tiempo real y descubriendo estaciones automáticamente…", "success");
+  setStatus("monitorStatus", "Conectando con el motor de adquisición. El mapa ya está disponible mientras se descubre la red…", "success");
+  $("mapFeedLabel").textContent = "DESCUBRIENDO RED";
 
   let socket;
   try {
@@ -681,14 +736,16 @@ function stopMonitor() {
 function handleMonitorMessage(message) {
   const type = message.type;
   if (type === "status") {
-    if (message.status === "discovering") {
+    if (message.status === "discovering" || message.status === "subscribing") {
       setStatus("monitorStatus", message.message || "Descubriendo estaciones…");
+      $("mapFeedLabel").textContent = message.status === "subscribing" ? "CONECTANDO ESTACIONES" : "DESCUBRIENDO RED";
     } else if (message.status === "streaming") {
       state.monitor.mode = message.mode || "";
       const live = state.monitor.mode === "seedlink";
       $("monitorModeBadge").textContent = live ? "SEEDLINK · FLUJO CONTINUO" : "FDSN · VENTANAS AUTOMÁTICAS";
       $("monitorModeBadge").className = `monitor-mode-badge ${live ? "live" : "fallback"}`;
       $("monitorServerLabel").textContent = message.server ? `Fuente: ${message.server}` : "Fuente: CSN";
+      $("mapFeedLabel").textContent = live ? "SEEDLINK · FLUJO EN VIVO" : "FDSN · ACTUALIZACIÓN PERIÓDICA";
       setStatus("monitorStatus", message.message || "Adquisición iniciada.", live ? "success" : "");
     } else if (message.status === "fallback") {
       setStatus("monitorStatus", message.message || "SeedLink no disponible; activando respaldo FDSN.", "error");
@@ -704,10 +761,10 @@ function handleMonitorMessage(message) {
       channels: (s.channels || []).map((c) => ({ ...c, response: false })),
     }));
     renderStationList();
-    renderMap();
+    renderMap(true);
     renderMonitorStationStatus();
     const meta = message.meta || {};
-    $("monitorNetworkSummary").textContent = `${meta.inventoryStations ?? state.stations.length} en inventario · ${meta.activeStationsInMonitor ?? "—"} activas en monitor CSN`;
+    $("monitorNetworkSummary").textContent = `${meta.inventoryStations ?? state.stations.length} estaciones disponibles · ${meta.activeStationsInMonitor ?? 0} reportadas activas por CSN`;
     $("monitorStationCount").textContent = String(state.monitor.stations.length);
     setStatus("monitorStatus", `Descubrimiento completado: ${state.monitor.stations.length} estaciones aptas para adquisición en la región de Chile.`, "success");
     return;
@@ -717,9 +774,15 @@ function handleMonitorMessage(message) {
     state.monitor.traces.set(id, message);
     state.monitor.stationState.set(id, { lastTrace: message.end, channel: message.channel, status: "activo" });
     state.monitor.lastReceived = new Date().toISOString();
-    renderMonitorStationStatus();
-    renderMonitorTraces();
-    $("monitorLastRun").textContent = `Última recepción: UTC ${new Date().toISOString().slice(11,19)} · ${id} ${message.channel}`;
+    const lastRender = Date.now() - state.monitor.lastMapRender > 4000;
+    if (lastRender) {
+      renderMonitorStationStatus();
+      renderMap();
+      state.monitor.lastMapRender = Date.now();
+    }
+    if (!state.monitor.focusStation || state.monitor.focusStation === id) renderMonitorTraces();
+    $("monitorLastRun").textContent = new Date().toISOString().slice(11,19);
+    $("mapFeedLabel").textContent = state.monitor.mode === "seedlink" ? "SEÑAL EN VIVO" : "ACTUALIZACIÓN PERIÓDICA";
     return;
   }
   if (type === "pick") {
@@ -736,7 +799,9 @@ function handleMonitorMessage(message) {
   }
   if (type === "event") {
     if (!message.event) return;
-    state.monitor.events.unshift(message.event);
+    const sameEvent = state.monitor.events.findIndex(old => old.id === message.event.id);
+    if (sameEvent >= 0) state.monitor.events[sameEvent] = message.event;
+    else state.monitor.events.unshift(message.event);
     state.monitor.events = state.monitor.events.slice(0, 50);
     state.solution = message.event.solution;
     renderMonitorHistory();
@@ -750,7 +815,7 @@ function handleMonitorMessage(message) {
     state.monitor.cycles++;
     updateMonitorMetrics();
     if (message.status === "ok") {
-      $("monitorLastRun").textContent = `Último ciclo FDSN: UTC ${new Date().toISOString().slice(11,19)} · ${message.traceCount || 0} trazas recibidas`;
+      $("monitorLastRun").textContent = new Date().toISOString().slice(11,19);
     } else if (message.message) {
       setStatus("monitorStatus", message.message, message.status === "error" ? "error" : "");
     }
@@ -774,9 +839,11 @@ function handleMonitorMessage(message) {
 }
 
 function updateMonitorMetrics() {
-  $("monitorStationCount").textContent = String(state.monitor.stations.length);
+  $("monitorStationCount").textContent = state.monitor.stations.length ? String(state.monitor.stations.length) : "—";
   $("monitorPickCount").textContent = String(state.monitor.picks.length);
   $("monitorEventCount").textContent = String(state.monitor.events.length);
+  const stationCounter = $("stationStatusCount");
+  if (stationCounter) stationCounter.textContent = String(state.monitor.stations.length);
 }
 
 function renderMonitorStationStatus() {
@@ -791,10 +858,11 @@ function renderMonitorStationStatus() {
     const bb = state.monitor.stationState.has(`${b.network}.${b.station}`) ? 0 : b.status === "activo" ? 1 : 2;
     return aa - bb || String(a.network).localeCompare(String(b.network)) || String(a.station).localeCompare(String(b.station));
   });
-  host.innerHTML = sorted.map((row) => {
+  host.innerHTML = sorted.slice(0, 45).map((row) => {
     const id = `${row.network}.${row.station}`;
     const live = state.monitor.stationState.get(id);
-    const active = Boolean(live);
+    const liveAge = live?.lastTrace ? Date.now() - new Date(live.lastTrace).getTime() : Infinity;
+    const active = Boolean(live && liveAge < 120000);
     const stale = !active && row.status === "activo";
     const status = active ? `RECIBIENDO · ${escapeHtml(live.channel)}` : stale ? `CSN · ${Math.round(row.latencySeconds)} s` : "ESPERANDO DATOS";
     const cls = active ? "candidate" : stale ? "quiet" : "problem";
@@ -805,7 +873,9 @@ function renderMonitorStationStatus() {
 
 function renderMonitorTraces() {
   const host = $("monitorLiveTraces");
-  const rows = [...state.monitor.traces.entries()].sort((a, b) => new Date(b[1].end).getTime() - new Date(a[1].end).getTime()).slice(0, 12);
+  let entries = [...state.monitor.traces.entries()];
+  if (state.monitor.focusStation) entries = entries.filter(([id]) => id === state.monitor.focusStation);
+  const rows = entries.sort((a, b) => new Date(b[1].end).getTime() - new Date(a[1].end).getTime()).slice(0, 8);
   if (!rows.length) {
     host.innerHTML = '<div class="monitor-empty">Esperando paquetes MiniSEED de las estaciones…</div>';
     return;
@@ -822,25 +892,28 @@ function renderMonitorTraces() {
 function renderMonitorHistory() {
   const host = $("monitorEventList");
   if (!state.monitor.events.length) {
-    host.innerHTML = '<div class="monitor-empty">Todavía no hay eventos asociados. Las detecciones individuales se muestran como candidatos hasta reunir evidencia de varias estaciones.</div>';
+    host.innerHTML = '<div class="monitor-empty">Aún no hay soluciones preliminares. Las detecciones individuales no se mostrarán como terremotos sin asociación de varias estaciones.</div>';
     return;
   }
-  host.innerHTML = state.monitor.events.map((event) => {
+  host.innerHTML = state.monitor.events.map((event, index) => {
     const solution = event.solution || {};
-    return `<article class="monitor-event-card good">
-      <div class="monitor-event-top"><strong>EVENTO PRELIMINAR · REVISAR</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></div>
-      <div class="monitor-event-coords">${Number(solution.latitude).toFixed(4)}° · ${Number(solution.longitude).toFixed(4)}°</div>
-      <div class="monitor-event-meta">Prof. ${Number(solution.depthKm).toFixed(1)} km · ${event.stationCount} estaciones · RMS ${Number(solution.rmsSeconds).toFixed(2)} s · GAP ${Number(solution.azimuthalGapDeg).toFixed(0)}°</div>
-      <div class="monitor-event-meta">Origen UTC: ${escapeHtml(fmtTime(solution.originTime))} · ${escapeHtml(event.id)}</div>
-      <div class="monitor-event-meta">${escapeHtml(event.reviewStatus || "Candidato experimental")}</div>
-    </article>`;
+    return `<button type="button" class="monitor-event-card ${index === 0 ? "good" : ""}" data-event-id="${escapeHtml(event.id)}">
+      <span class="monitor-event-top"><strong>EVENTO PRELIMINAR · REVISAR</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></span>
+      <span class="monitor-event-coords">${Number(solution.latitude).toFixed(3)}° · ${Number(solution.longitude).toFixed(3)}°</span>
+      <span class="monitor-event-meta">Prof. ${Number(solution.depthKm).toFixed(1)} km · ${event.stationCount} estaciones · RMS ${Number(solution.rmsSeconds).toFixed(2)} s</span>
+      <span class="monitor-event-meta">Origen UTC: ${escapeHtml(fmtTime(solution.originTime))}</span>
+      <span class="monitor-event-meta">${escapeHtml(event.reviewStatus || "Candidato experimental")} · Ver en mapa ↗</span>
+    </button>`;
   }).join("");
+  host.querySelectorAll("[data-event-id]").forEach(button => {
+    button.addEventListener("click", () => focusMapOnEvent(button.dataset.eventId));
+  });
 }
 
 function exportMonitorHistory() {
   const payload = {
     application: "SismoAnálisis Chile",
-    version: "0.5.0",
+    version: "0.6.0",
     exportDateUTC: new Date().toISOString(),
     monitoring: {
       startedAtUTC: state.monitor.startedAt,
@@ -870,6 +943,9 @@ $("exportButton").addEventListener("click", exportSolution);
 $("startMonitorButton").addEventListener("click", startMonitor);
 $("stopMonitorButton").addEventListener("click", stopMonitor);
 $("exportMonitorButton").addEventListener("click", exportMonitorHistory);
+$("mapHomeButton").addEventListener("click", centerChile);
+$("mapFullscreenButton").addEventListener("click", toggleMapFullscreen);
+$("traceAllButton").addEventListener("click", () => { state.monitor.focusStation = null; renderMonitorTraces(); });
 
 setDefaultTimes();
 updateMonitorAvailability();

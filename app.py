@@ -29,10 +29,10 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.5 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.6 (research; hosted web app)"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.5.0")
+app = FastAPI(title="SismoAnálisis Chile", version="0.6.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -147,10 +147,34 @@ def home():
     return FileResponse(BASE_DIR / "static" / "index.html")
 
 
+@app.get("/api/ready")
+def ready():
+    """Cheap local readiness probe; never waits on external CSN services."""
+    return {
+        "ok": True,
+        "app": "SismoAnálisis Chile",
+        "version": "0.6.0",
+        "ready": True,
+        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+
+
 @app.get("/api/health")
 def health():
-    """Distinguish a running local app from a reachable CSN data service."""
-    checks: dict[str, Any] = {}
+    """Fast local health endpoint suitable for Render health checks."""
+    return {
+        "ok": True,
+        "app": "SismoAnálisis Chile",
+        "version": "0.6.0",
+        "ready": True,
+        "sourceChecks": "not-run",
+        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+
+
+@app.get("/api/health/sources")
+def health_sources():
+    """Optional diagnostic that checks CSN services; not used by Render readiness."""
     targets = {
         "station": f"{CSN_BASE}/station/1/version",
         "dataselect": f"{CSN_BASE}/dataselect/1/version",
@@ -159,7 +183,7 @@ def health():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.5"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.6"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
@@ -169,13 +193,14 @@ def health():
         except requests.RequestException as exc:
             return name, {"ok": False, "httpStatus": None, "version": None, "error": str(exc)[:180]}
 
+    checks: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for name, result in pool.map(lambda item: probe(*item), targets.items()):
             checks[name] = result
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
@@ -628,7 +653,7 @@ def _monitor_station_cycle(station: StationSelection, start: str, end: str,
         response = requests.post(
             DATASELECT_URL,
             data="\n".join(selection_lines),
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.5"},
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.6"},
             timeout=25,
         )
     except requests.RequestException as exc:
@@ -1031,10 +1056,10 @@ AUTO_REGION = {
     "minlongitude": float(os.getenv("AUTO_MIN_LON", "-80")),
     "maxlongitude": float(os.getenv("AUTO_MAX_LON", "-66")),
 }
-MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "100"))
-MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "20"))
-FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "35"))
-FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "55"))
+MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "28"))
+MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "12"))
+FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
+FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "70"))
 FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "18"))
 
 
@@ -1129,108 +1154,192 @@ def _even_station_sample(stations: list[dict[str, Any]], limit: int) -> list[dic
     return [ordered[int(i)] for i in indices]
 
 
-def discover_live_stations() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Discover Chile-region broadband streams from CSN FDSN and live SeedLink status."""
+_DISCOVERY_CACHE_LOCK = threading.Lock()
+_DISCOVERY_CACHE: dict[str, Any] = {"expires": 0.0, "stations": None, "meta": None}
+DISCOVERY_CACHE_SECONDS = int(os.getenv("DISCOVERY_CACHE_SECONDS", "900"))
+
+
+def _parse_station_text_inventory(text: str) -> dict[tuple[str, str], dict[str, Any]]:
+    """Parse the compact FDSN Station text format (channel level)."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    family_rank = {"HH": 0, "BH": 1, "HN": 2}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = [part.strip() for part in line.split("|")]
+        if len(cols) < 15:
+            continue
+        try:
+            net, sta, loc, cha = cols[0], cols[1], cols[2], cols[3]
+            lat, lon, elev = float(cols[4]), float(cols[5]), float(cols[6] or 0)
+            sample_rate = float(cols[14]) if cols[14] else None
+        except (ValueError, IndexError):
+            continue
+        if not net or not sta or not cha or not (math.isfinite(lat) and math.isfinite(lon)):
+            continue
+        family = cha[:2].upper()
+        component = cha[-1:].upper()
+        if family not in family_rank or component not in {"Z", "N", "E", "1", "2"}:
+            continue
+        key = (net, sta)
+        item = grouped.setdefault(key, {
+            "network": net, "station": sta, "latitude": lat, "longitude": lon,
+            "elevation": elev, "_groups": {},
+        })
+        if abs(item["latitude"] - lat) > 0.02 or abs(item["longitude"] - lon) > 0.02:
+            # Prefer first active coordinate tuple; avoid mixing channel epochs.
+            continue
+        item["_groups"].setdefault(family, []).append({
+            "channel": cha, "location": "" if loc == "--" else loc,
+            "sampleRate": sample_rate if sample_rate and math.isfinite(sample_rate) else None,
+        })
+
+    result: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, item in grouped.items():
+        groups = item.pop("_groups")
+        for family in sorted(groups, key=lambda f: family_rank[f]):
+            channels = groups[family]
+            # Choose a single location code, then retain the vertical and one
+            # horizontal component. This is enough for a light P/S detector and
+            # keeps the FDSN request/SeedLink subscription set small.
+            by_location: dict[str, list[dict[str, Any]]] = {}
+            for ch in channels:
+                by_location.setdefault(ch["location"], []).append(ch)
+            location_sets = sorted(by_location.items(), key=lambda pair: (pair[0] != "", pair[0]))
+            selected = None
+            for location, rows in location_sets:
+                by_component = {r["channel"][-1:].upper(): r for r in rows}
+                vertical = by_component.get("Z")
+                horizontal = next((by_component[c] for c in ("N", "E", "1", "2") if c in by_component), None)
+                if vertical and horizontal:
+                    selected = [vertical, horizontal]
+                    break
+            if selected:
+                item.update({
+                    "channels": selected,
+                    "selector": family + "?",
+                    "status": "desconocido",
+                    "latencySeconds": None,
+                })
+                result[key] = item
+                break
+    return result
+
+
+def _stationxml_to_inventory(content: bytes) -> dict[tuple[str, str], dict[str, Any]]:
+    root = ET.fromstring(content)
+    rows = []
+    for net_el in root.iter():
+        if local_name(net_el.tag) != "Network":
+            continue
+        net_code = net_el.attrib.get("code", "")
+        for sta_el in list(net_el):
+            if local_name(sta_el.tag) != "Station":
+                continue
+            sta_code = sta_el.attrib.get("code", "")
+            lat = child_text(sta_el, "Latitude", "nan")
+            lon = child_text(sta_el, "Longitude", "nan")
+            elev = child_text(sta_el, "Elevation", "0")
+            for ch_el in list(sta_el):
+                if local_name(ch_el.tag) != "Channel":
+                    continue
+                cha = ch_el.attrib.get("code", "")
+                loc = ch_el.attrib.get("locationCode", "") or "--"
+                rows.append("|".join([
+                    net_code, sta_code, loc, cha, lat, lon, elev, "0", "0", "0",
+                    "", "", "", "", child_text(ch_el, "SampleRate", ""), "", "",
+                ]))
+    return _parse_station_text_inventory("\n".join(rows))
+
+
+def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
     params = {
-        "format": "xml", "level": "channel", "network": "*",
+        "format": "text", "level": "channel", "network": "*",
         "channel": "HH?,BH?,HN?",
         "minlatitude": AUTO_REGION["minlatitude"], "maxlatitude": AUTO_REGION["maxlatitude"],
         "minlongitude": AUTO_REGION["minlongitude"], "maxlongitude": AUTO_REGION["maxlongitude"],
         "includerestricted": "false",
     }
-    station_response = fdsn_get(STATION_URL, params, timeout=90)
-    try:
-        root = ET.fromstring(station_response.content)
-    except ET.ParseError as exc:
-        raise RuntimeError("El inventario FDSN del CSN devolvió XML no interpretable.") from exc
+    response = requests.get(STATION_URL, params=params, timeout=(4, 24),
+                            headers={"User-Agent": "SismoAnalisisChile/0.6"})
+    if response.status_code >= 400:
+        raise RuntimeError(f"FDSN Station HTTP {response.status_code}: {response.text[:160]}")
+    text = response.text or ""
+    is_xml = text.lstrip().startswith("<?xml") or "<FDSNStationXML" in text[:500]
+    inventory = _stationxml_to_inventory(response.content) if is_xml and response.content else _parse_station_text_inventory(text)
+    if not inventory:
+        # Compatibility fallback for endpoints that ignore format=text or return
+        # a non-standard text header. Avoid a second request when XML was received.
+        if not is_xml:
+            xml_params = dict(params)
+            xml_params["format"] = "xml"
+            response = requests.get(STATION_URL, params=xml_params, timeout=(4, 24),
+                                    headers={"User-Agent": "SismoAnalisisChile/0.6"})
+            response.raise_for_status()
+            inventory = _stationxml_to_inventory(response.content)
+    if not inventory:
+        raise RuntimeError("El inventario FDSN no devolvió estaciones con pares vertical-horizontal compatibles.")
+    return inventory
 
-    inventory: dict[tuple[str, str], dict[str, Any]] = {}
-    family_rank = {"HH": 0, "BH": 1, "HN": 2}
-    for net in root.iter():
-        if local_name(net.tag) != "Network":
-            continue
-        net_code = net.attrib.get("code", "")
-        for sta in list(net):
-            if local_name(sta.tag) != "Station":
-                continue
-            sta_code = sta.attrib.get("code", "")
-            try:
-                lat = float(child_text(sta, "Latitude", "nan"))
-                lon = float(child_text(sta, "Longitude", "nan"))
-                elev = float(child_text(sta, "Elevation", "0"))
-            except ValueError:
-                continue
-            if not (math.isfinite(lat) and math.isfinite(lon)):
-                continue
-            channel_groups: dict[str, list[dict[str, Any]]] = {}
-            for ch in list(sta):
-                if local_name(ch.tag) != "Channel":
-                    continue
-                code = ch.attrib.get("code", "")
-                family = code[:2]
-                component = code[-1:].upper()
-                if family not in family_rank or component not in {"Z", "N", "E", "1", "2"}:
-                    continue
-                try:
-                    rate = float(child_text(ch, "SampleRate", "nan"))
-                except ValueError:
-                    rate = None
-                channel_groups.setdefault(family, []).append({
-                    "channel": code,
-                    "location": ch.attrib.get("locationCode", ""),
-                    "sampleRate": rate if rate and math.isfinite(rate) else None,
-                })
-            if not channel_groups:
-                continue
-            selected_family = None
-            for family in sorted(channel_groups, key=lambda f: family_rank[f]):
-                comps = {c["channel"][-1:].upper() for c in channel_groups[family]}
-                if "Z" in comps and comps.intersection({"N", "E", "1", "2"}):
-                    selected_family = family
-                    break
-            if selected_family is None:
-                continue
-            channels = sorted(channel_groups[selected_family], key=lambda c: c["channel"])
-            inventory[(net_code, sta_code)] = {
-                "network": net_code, "station": sta_code,
-                "latitude": lat, "longitude": lon, "elevation": elev,
-                "channels": channels, "selector": selected_family + "?",
-                "status": "desconocido", "latencySeconds": None,
-            }
 
-    live_rows: list[tuple[str, str, str]] = []
-    status_page_ok = False
+def _fetch_seedlink_status_rows() -> tuple[list[tuple[str, str, str]], bool]:
     try:
-        page = HTTP.get(MONITOR_INDEX_URL, timeout=20)
-        if page.status_code == 200 and page.text:
-            parser = _SeedLinkMonitorHTMLParser()
-            parser.feed(page.text)
-            live_rows = parser.rows
-            status_page_ok = bool(live_rows)
+        page = requests.get(MONITOR_INDEX_URL, timeout=(3, 7),
+                            headers={"User-Agent": "SismoAnalisisChile/0.6"})
+        if page.status_code != 200 or not page.text:
+            return [], False
+        parser = _SeedLinkMonitorHTMLParser()
+        parser.feed(page.text)
+        return parser.rows, bool(parser.rows)
     except requests.RequestException:
-        pass
+        return [], False
+
+
+def discover_live_stations(progress=None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Cached, compact and parallel discovery so the monitor becomes useful faster."""
+    now = time.time()
+    with _DISCOVERY_CACHE_LOCK:
+        cached = _DISCOVERY_CACHE.get("stations")
+        if cached is not None and now < float(_DISCOVERY_CACHE.get("expires", 0)):
+            if progress:
+                progress("Inventario de estaciones recuperado desde caché; verificando latencias recientes…")
+            cached_meta = json.loads(json.dumps(_DISCOVERY_CACHE["meta"]))
+            cached_meta["discoveryCached"] = True
+            return json.loads(json.dumps(cached)), cached_meta
+
+    if progress:
+        progress("Consultando en paralelo el inventario compacto y el estado de transmisión del CSN…")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        station_future = pool.submit(_fetch_fdsn_station_text)
+        status_future = pool.submit(_fetch_seedlink_status_rows)
+        try:
+            inventory = station_future.result(timeout=28)
+        except Exception as exc:
+            raise RuntimeError(f"No se pudo obtener el inventario compacto FDSN: {str(exc)[:190]}") from exc
+        try:
+            live_rows, status_page_ok = status_future.result(timeout=9)
+        except Exception:
+            live_rows, status_page_ok = [], False
 
     active: dict[tuple[str, str], float] = {}
     for net_code, sta_code, latency_raw in live_rows:
-        if latency_raw:
+        try:
             latency = float(latency_raw)
-            if latency <= 180:
-                active[(net_code, sta_code)] = latency
+        except (ValueError, TypeError):
+            continue
+        if 0 <= latency <= 180:
+            active[(net_code, sta_code)] = latency
 
     if active:
         matched = set(inventory).intersection(active)
-        # If the station monitor's codes cannot be reconciled with the FDSN
-        # inventory, don't silently discard the entire network.
-        if len(matched) >= 4:
-            chosen = [inventory[key] for key in matched]
-        else:
-            chosen = list(inventory.values())
-            status_page_ok = False
+        chosen = [inventory[key] for key in matched] if len(matched) >= 4 else list(inventory.values())
+        status_page_ok = len(matched) >= 4
     else:
         chosen = list(inventory.values())
         status_page_ok = False
 
-    chosen.sort(key=lambda x: (float(x["latitude"]), float(x["longitude"])))
+    chosen.sort(key=lambda row: (float(row["latitude"]), float(row["longitude"])))
     stream_stations = _even_station_sample(chosen, MAX_SEEDLINK_STATIONS)
     for row in stream_stations:
         latency = active.get((row["network"], row["station"]))
@@ -1242,8 +1351,13 @@ def discover_live_stations() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         "activeStationsInMonitor": len(active),
         "stationsSelected": len(stream_stations),
         "seedlinkMonitorVerified": status_page_ok,
+        "discoveryCached": False,
         "region": AUTO_REGION,
     }
+    with _DISCOVERY_CACHE_LOCK:
+        _DISCOVERY_CACHE["stations"] = json.loads(json.dumps(stream_stations))
+        _DISCOVERY_CACHE["meta"] = json.loads(json.dumps(meta))
+        _DISCOVERY_CACHE["expires"] = time.time() + DISCOVERY_CACHE_SECONDS
     return stream_stations, meta
 
 
@@ -1465,9 +1579,11 @@ class _AutomaticMonitorWorker:
             pass
 
     def run(self):
-        self.emit({"type": "status", "status": "discovering", "message": "Descubriendo automáticamente estaciones del CSN en Chile…"})
+        self.emit({"type": "status", "status": "discovering", "message": "Iniciando monitor. El mapa ya está disponible; consultando inventario compacto del CSN…"})
         try:
-            self.stations, meta = discover_live_stations()
+            self.stations, meta = discover_live_stations(
+                progress=lambda message: self.emit({"type": "status", "status": "discovering", "message": message})
+            )
         except Exception as exc:
             if not self.stop_event.is_set():
                 self.emit({"type": "error", "message": f"No se pudo descubrir la red del CSN: {str(exc)[:250]}"})
@@ -1509,7 +1625,7 @@ class _AutomaticMonitorWorker:
         # SeedLink feed exists, but the external client endpoint is not yet
         # published/verified. An inaccessible port must fall back quickly.
         try:
-            with socket.create_connection((SEEDLINK_HOST, SEEDLINK_PORT), timeout=8):
+            with socket.create_connection((SEEDLINK_HOST, SEEDLINK_PORT), timeout=3.5):
                 pass
         except OSError as exc:
             raise RuntimeError(f"No hay acceso TCP al endpoint candidato: {exc}") from exc
@@ -1519,7 +1635,7 @@ class _AutomaticMonitorWorker:
         self.client = client
         sock = getattr(getattr(client, "conn", None), "socket", None)
         if sock is not None:
-            sock.settimeout(12)
+            sock.settimeout(6)
         try:
             # Multi-station mode is required by EasySeedLinkClient.select_stream.
             capabilities = list(client.capabilities)
@@ -1527,12 +1643,14 @@ class _AutomaticMonitorWorker:
             raise RuntimeError(f"El servidor no entregó capacidades SeedLink compatibles: {exc}") from exc
         selected = 0
         failures = []
-        for station in self.stations:
+        for index, station in enumerate(self.stations, start=1):
             if self.stop_event.is_set():
                 break
             try:
                 client.select_stream(station["network"], station["station"], station["selector"])
                 selected += 1
+                if index % 6 == 0:
+                    self.emit({"type": "status", "status": "subscribing", "message": f"Suscribiendo estaciones al flujo SeedLink: {selected}/{len(self.stations)}…"})
             except Exception as exc:
                 failures.append(f"{station['network']}.{station['station']}: {str(exc)[:70]}")
         if selected < 4:
@@ -1642,7 +1760,7 @@ class _AutomaticMonitorWorker:
     def _run_fdsn_fallback(self):
         stations = _even_station_sample(self.stations, MAX_FDSN_FALLBACK_STATIONS)
         if len(stations) < 4:
-            self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos cuatro estaciones con canales de tres componentes."})
+            self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos cuatro estaciones con canales verticales y horizontales."})
             return
         self.mode = "fdsn_poll"
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
@@ -1663,7 +1781,7 @@ class _AutomaticMonitorWorker:
                     lines.append(f"{station['network']} {station['station']} {location} {ch['channel']} {start_iso} {end_iso}")
             try:
                 response = HTTP.post(DATASELECT_URL, data="\n".join(lines),
-                                     headers={"Content-Type": "text/plain"}, timeout=90)
+                                     headers={"Content-Type": "text/plain"}, timeout=38)
                 if response.status_code == 204 or not response.content:
                     self.emit({"type": "cycle", "status": "sin_datos", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
                                "message": "El CSN no devolvió muestras para la ventana reciente; se reintentará."})
@@ -1695,8 +1813,9 @@ _monitor_worker: _AutomaticMonitorWorker | None = None
 @app.get("/api/monitor/config")
 def monitor_config():
     return {
-        "applicationVersion": "0.5.0",
+        "applicationVersion": "0.6.0",
         "mode": "automatic-network-monitor",
+        "discoveryCacheSeconds": DISCOVERY_CACHE_SECONDS,
         "seedlinkEnabled": SEEDLINK_ENABLED,
         "seedlinkHost": SEEDLINK_HOST,
         "seedlinkPort": SEEDLINK_PORT,

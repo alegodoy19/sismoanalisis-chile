@@ -31,9 +31,9 @@
     <main class="workspace">
       <section class="intro-row">
         <div>
-          <div class="eyebrow">MONITOREO Y ANÁLISIS EXPERIMENTAL <span class="eyebrow-line"></span> V0.5</div>
-          <h1>De la señal al <em>hipocentro.</em></h1>
-          <p class="intro-copy">Descubre automáticamente estaciones disponibles del CSN, recibe señales en tiempo real cuando SeedLink está accesible y genera candidatos de eventos sin selección manual de estaciones.</p>
+          <div class="eyebrow">MONITOR SÍSMICO NACIONAL <span class="eyebrow-line"></span> V0.6</div>
+          <h1>Actividad sísmica de <em>Chile.</em></h1>
+          <p class="intro-copy">Una vista nacional para observar estaciones, señales y eventos preliminares en un solo lugar.</p>
         </div>
         <div class="time-chip"><span class="pulse-dot"></span><div><small>RELOJ UTC</small><strong id="utcClock">--:--:--</strong></div></div>
       </section>
@@ -46,33 +46,60 @@
         <div class="pipeline-step"><b>05</b><span>Hipocentro</span></div>
       </section>
 
-      <section class="panel monitor-panel monitor-live-panel">
-            <div class="panel-heading">
-              <div><span class="section-index">01 / MONITOREO AUTOMÁTICO</span><h2>Monitor nacional automático</h2></div>
-              <span id="monitorBadge" class="monitor-badge idle">DETENIDO</span>
-            </div>
-            <p class="panel-help">El sistema descubre estaciones del CSN dentro de Chile y se suscribe automáticamente a sus canales. No necesitas seleccionar estaciones. Mantén esta pestaña abierta durante la sesión.</p>
-            <div class="monitor-mode-line"><span id="monitorModeBadge" class="monitor-mode-badge">SIN ADQUISICIÓN</span><span id="monitorServerLabel">Fuente: CSN · SeedLink / FDSN</span></div>
-            <div class="monitor-buttons">
-              <button id="startMonitorButton" class="button primary"><span class="button-icon">▶</span> Iniciar monitor nacional</button>
-              <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
-            </div>
-            <div id="monitorStatus" class="inline-status" role="status">Listo para descubrir estaciones y conectar la red automáticamente.</div>
-            <div class="monitor-metrics">
-              <div><small>ESTACIONES</small><strong id="monitorStationCount">0</strong></div>
-              <div><small>FASES DETECTADAS</small><strong id="monitorPickCount">0</strong></div>
-              <div><small>EVENTOS PRELIMINARES</small><strong id="monitorEventCount">0</strong></div>
-            </div>
-            <div class="monitor-last-run" id="monitorLastRun">Última recepción: —</div>
-            <div class="monitor-subheading"><span>ACTIVIDAD DE LA RED</span><span id="monitorNetworkSummary">Sin datos</span></div>
-            <div id="monitorStationStatus" class="monitor-station-status"><div class="monitor-empty">Las estaciones descubiertas aparecerán al iniciar el monitor.</div></div>
-            <div class="monitor-subheading"><span>SEÑALES RECIENTES</span><span>Últimos canales recibidos</span></div>
-            <div id="monitorLiveTraces" class="monitor-live-traces"><div class="monitor-empty">Esperando formas de onda…</div></div>
-            <div class="monitor-subheading"><span>EVENTOS DETECTADOS</span><button id="exportMonitorButton" class="button outline small" type="button">Exportar historial ↗</button></div>
-            <div id="monitorEventList" class="monitor-event-list"><div class="monitor-empty">El historial de eventos aparecerá aquí.</div></div>
-            <p class="monitor-disclaimer">Experimental · detecciones y localizaciones preliminares no oficiales. La magnitud no está calibrada. El modo SeedLink es continuo mientras la conexión permanezca activa; el respaldo FDSN consulta ventanas periódicas y no equivale a una transmisión continua.</p>
-          </section>
+      <section class="monitor-commandbar panel" aria-label="Control del monitor nacional">
+        <div class="monitor-command-main">
+          <div class="monitor-command-title">
+            <span id="monitorBadge" class="monitor-badge idle">DETENIDO</span>
+            <div><strong>Monitor nacional</strong><small id="monitorStatus" role="status">Listo para iniciar el monitoreo de la red chilena.</small></div>
+          </div>
+          <div class="monitor-mode-line"><span id="monitorModeBadge" class="monitor-mode-badge">SIN ADQUISICIÓN</span><span id="monitorServerLabel">Fuente: CSN · SeedLink / FDSN</span></div>
+        </div>
+        <div class="monitor-buttons">
+          <button id="startMonitorButton" class="button primary"><span class="button-icon">▶</span> Iniciar monitor</button>
+          <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
+        </div>
+      </section>
 
+      <section class="monitor-kpis" aria-label="Indicadores de la red">
+        <div><span class="kpi-icon">⌖</span><small>ESTACIONES MONITOREADAS</small><strong id="monitorStationCount">—</strong></div>
+        <div><span class="kpi-icon">◉</span><small>FASES CANDIDATAS</small><strong id="monitorPickCount">0</strong></div>
+        <div><span class="kpi-icon">✣</span><small>EVENTOS PRELIMINARES</small><strong id="monitorEventCount">0</strong></div>
+        <div><span class="kpi-icon">◷</span><small>ÚLTIMA RECEPCIÓN</small><strong id="monitorLastRun">—</strong></div>
+      </section>
+
+      <section class="national-dashboard">
+        <div class="map-workspace panel">
+          <div class="map-toolbar">
+            <div><span class="section-index">01 / VISTA NACIONAL</span><h2>Mapa sísmico de Chile</h2><p id="monitorNetworkSummary">La red y sus estaciones aparecerán al iniciar el monitor.</p></div>
+            <div class="map-actions"><button id="mapHomeButton" class="button outline small" type="button">Vista Chile</button><button id="mapFullscreenButton" class="button outline small" type="button">Pantalla completa ⛶</button></div>
+          </div>
+          <div class="map-stage">
+            <div id="networkMap" class="network-map"><div class="map-fallback">Mapa nacional · esperando conexión</div></div>
+            <div class="map-live-legend"><span><i class="map-dot active-dot"></i>Recibiendo señal</span><span><i class="map-dot reported-dot"></i>Activa en CSN</span><span><i class="map-dot inactive-dot"></i>Sin datos recientes</span><span><i class="map-dot event-dot"></i>Evento preliminar</span></div>
+            <div class="map-live-stamp"><span class="pulse-dot"></span><span id="mapFeedLabel">MONITOR INACTIVO</span></div>
+          </div>
+          <div class="map-footline"><span>CSN · Red Sismológica Nacional · FDSN / SeedLink</span><span>Los eventos son estimaciones experimentales, no oficiales</span></div>
+        </div>
+
+        <aside class="dashboard-rail">
+          <section class="panel event-rail-panel">
+            <div class="rail-heading"><div><span class="section-index">02 / ACTIVIDAD RECIENTE</span><h2>Eventos detectados</h2></div><button id="exportMonitorButton" class="button outline small" type="button">Exportar ↗</button></div>
+            <div id="monitorEventList" class="monitor-event-list"><div class="monitor-empty">Los eventos asociados aparecerán aquí. El sistema primero debe reunir señales compatibles de varias estaciones.</div></div>
+          </section>
+          <section class="panel network-rail-panel">
+            <div class="rail-heading"><div><span class="section-index">03 / ESTACIONES</span><h2>Estado de la red</h2></div><span class="rail-count" id="stationStatusCount">0</span></div>
+            <div id="monitorStationStatus" class="monitor-station-status"><div class="monitor-empty">Esperando el descubrimiento automático de estaciones.</div></div>
+          </section>
+          <section class="panel traces-rail-panel">
+            <div class="rail-heading"><div><span class="section-index">04 / SEÑALES</span><h2>Formas de onda recientes</h2></div><button id="traceAllButton" class="button outline small" type="button">Todas</button></div>
+            <div id="monitorLiveTraces" class="monitor-live-traces"><div class="monitor-empty">Esperando paquetes sísmicos…</div></div>
+          </section>
+        </aside>
+      </section>
+      <p class="monitor-disclaimer">Herramienta experimental de investigación. Las detecciones y localizaciones son preliminares, pueden contener falsos positivos y no sustituyen al CSN ni constituyen un sistema de alerta temprana. El modo FDSN utiliza ventanas periódicas; solo SeedLink es transmisión continua.</p>
+
+      <details class="advanced-tools">
+        <summary><span>Herramientas de análisis avanzado</span><small>Consulta manual de estaciones · señales · revisión de fases · inversión</small></summary>
       <div class="main-grid">
         <aside class="control-column">
           <section class="panel query-panel">
@@ -182,12 +209,7 @@
             </div>
           </section>
 
-          <section class="panel map-panel">
-            <div class="panel-heading"><div><span class="section-index">09 / CONTEXTO ESPACIAL</span><h2>Red sísmica y epicentro</h2></div><span class="mini-icon">⌖</span></div>
-            <p class="panel-help">Estaciones del inventario consultado. Cuando exista una solución, se mostrará el epicentro estimado y su geometría de observación.</p>
-            <div id="networkMap" class="network-map"><div class="map-fallback">El mapa requiere conexión a Internet para cargar la cartografía base.</div></div>
-            <div class="map-legend"><span><i class="map-dot station-dot"></i>Estaciones</span><span><i class="map-dot epicenter-dot"></i>Epicentro estimado</span><span><i class="map-line"></i>Distancias a estaciones utilizadas</span></div>
-          </section>
+
 
           <section id="residualPanel" class="panel residual-panel hidden">
             <div class="panel-heading"><div><span class="section-index">08 / CONTROL DE CALIDAD</span><h2>Residuales por estación</h2></div><button id="exportButton" class="button outline small">Exportar JSON ↗</button></div>
@@ -197,7 +219,9 @@
         </section>
       </div>
 
-      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Monitor experimental de investigación · v0.5 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
+      </details>
+
+      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Monitor experimental de investigación · v0.6 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
     </main>
   </div>
   <div id="toast" class="toast" role="status"></div>
