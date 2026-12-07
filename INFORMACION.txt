@@ -1,0 +1,90 @@
+# Dependencias para Render / pip: pip install -r INFORMACION.txt
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+requests>=2.32,<3
+numpy>=2.0,<3
+scipy>=1.15,<2
+obspy>=1.5.2,<1.6
+
+# -----------------------------------------------------------------------------
+# INFORMACION DEL SISTEMA
+# -----------------------------------------------------------------------------
+# Aplicacion web de monitoreo y analisis sismologico centrada en Chile.
+# El mapa nacional permite observar estaciones, actividad, asociaciones y eventos
+# preliminares. El sistema incorpora gestion de estaciones, filtros, exclusiones,
+# inspeccion de trazas, revision de fases, parametros de deteccion y exportacion.
+#
+# ADQUISICION DE DATOS
+# - Descubre estaciones y canales desde FDSN Station del Centro Sismologico Nacional.
+# - Intenta recibir MiniSEED de forma continua mediante SeedLink cuando el host y
+#   puerto configurados aceptan clientes externos.
+# - Si SeedLink no esta disponible, utiliza solicitudes FDSN DataSelect por ventanas.
+#   Este respaldo es periodico y no equivale a una transmision continua.
+# - El usuario debe mantener abierta la sesion de monitor en el navegador.
+# - El alojamiento gratuito puede suspenderse por inactividad, reinicios o limites
+#   de uso. No se garantiza operacion 24/7.
+#
+# ESTACIONES Y DETECCION
+# - El inventario geografico se descubre automaticamente dentro de la region configurada.
+# - Las estaciones pueden buscarse, inspeccionarse y excluirse desde el panel de red.
+# - Las preferencias, exclusiones, mapa inicial y umbrales se guardan en el navegador.
+# - STA/LTA y refinamiento AIC proponen llegadas P/S; no certifican por si solos
+#   que se trate de un sismo.
+# - La asociacion exige estaciones unicas, suficientes fases y una ventana temporal.
+# - La localizacion usa TauP con IASP91 y controles de RMS, GAP, condicion numerica,
+#   profundidad e incertidumbre. Es experimental y requiere revision.
+#
+# MAGNITUDES
+# - ML: simula Wood-Anderson de periodo libre 0,8 s, mide amplitudes P/S y limita
+#   las estaciones a menos de 600 km. La referencia del articulo CSN es 0,001 mm
+#   a 100 km. El termino de atenuacion usado en la estimacion provisional procede
+#   de Bakun-Joyner (California central) y NO esta calibrado para Chile.
+# - Mw: ajuste espectral Brune omega-cuadrado con parametros de propagacion asumidos.
+#   Es una estimacion experimental, no una inversion oficial del CSN.
+# - Mww: solo se adjunta cuando existe una solucion W-phase publicada por el CSN
+#   que coincide en tiempo y ubicacion. Esta aplicacion no ejecuta localmente una
+#   inversion W-phase independiente.
+# - El umbral ML/Mw es configurable y operativo; no es un umbral impuesto por el CSN.
+# - Las magnitudes preliminares no deben interpretarse como valores oficiales.
+#
+# CONFIGURACION
+# - El panel Configuracion controla region, adquisicion, filtros, ventanas STA/LTA,
+#   umbrales de disparo, asociacion, minimo/maximo de estaciones, calidad, mapa,
+#   notificaciones y umbral operativo de magnitud.
+# - Exportacion e importacion de configuracion en JSON.
+# - Restaurar valores predeterminados desde el panel.
+#
+# DESPLIEGUE EN RENDER
+# - Runtime: Python 3.12.8 (archivo .python-version).
+# - Build Command: pip install -r INFORMACION.txt
+# - Start Command: uvicorn app:app --host 0.0.0.0 --port $PORT
+# - Health Check Path: /api/ready
+# - No instalar Python ni ObsPy en el computador del usuario: se ejecutan en Render.
+# - Si el servicio Render existente conserva un Build Command anterior, cambiarlo
+#   en Settings por: pip install -r INFORMACION.txt
+#
+# ENDPOINTS
+# - GET /api/ready: disponibilidad local del backend.
+# - GET /api/health/sources: prueba opcional de conectividad FDSN.
+# - GET /api/monitor/config: configuracion efectiva del motor.
+# - GET /api/magnitude/wphase/status: diagnostico del catalogo W-phase del CSN.
+# - GET /api/stations: consulta manual del inventario.
+# - POST /api/analyze: descarga y analisis manual de una ventana MiniSEED.
+# - POST /api/locate: localizacion manual desde fases confirmadas.
+# - WS /ws/monitor: sesion automatica de adquisicion, deteccion y asociacion.
+#
+# FUENTES PRINCIPALES
+# - https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/
+# - https://www.csn.uchile.cl/focalmechanism/
+# - https://eew.csn.uchile.cl/seedlink/
+# - https://eew.csn.uchile.cl/fdsnws/station/1/
+# - https://eew.csn.uchile.cl/fdsnws/dataselect/1/
+# - https://eew.csn.uchile.cl/fdsnws/availability/1/
+#
+# LIMITACIONES Y USO
+# - No es un sistema de alerta temprana, un servicio oficial ni un reemplazo del CSN.
+# - La atenuacion ML y los parametros Brune requieren calibracion regional y
+#   comparacion retrospectiva con eventos del catalogo chileno.
+# - La deteccion automatica puede presentar falsos positivos por ruido o transitorios.
+# - Los registros y el historial de sesion se conservan en memoria del monitor y en
+#   el navegador; exporta el historial para conservar una copia.

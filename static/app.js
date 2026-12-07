@@ -1,4 +1,52 @@
 const API = "";
+const SETTINGS_KEY = "sismoanalisis.preferences";
+const HISTORY_KEY = "sismoanalisis.event-history";
+const DEFAULT_SETTINGS = {
+  region: { minlatitude: -57, maxlatitude: -17, minlongitude: -80, maxlongitude: -66 },
+  seedlinkEnabled: true,
+  maxSeedLinkStations: 28,
+  maxFdsnStations: 12,
+  fdsnPollIntervalSeconds: 60,
+  fdsnWindowSeconds: 70,
+  fdsnDelaySeconds: 18,
+  filterLowHz: 0.5,
+  filterHighHz: 10,
+  staSeconds: 0.5,
+  ltaSeconds: 8,
+  triggerOn: 3.5,
+  triggerOff: 1.4,
+  minimumCandidateRatio: 4,
+  associationWindowSeconds: 180,
+  maximumRmsSeconds: 2.5,
+  maximumAzimuthalGapDegrees: 270,
+  minStations: 4,
+  maxStations: 12,
+  excludedStations: [],
+  mapBaseLayer: "satellite",
+  showInactiveStations: true,
+  desktopNotifications: false,
+  notificationMinMagnitude: 4.5,
+  magnitudeSwitchThreshold: 4.5,
+};
+function loadSettings() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    const merged = { ...DEFAULT_SETTINGS, ...raw, region: { ...DEFAULT_SETTINGS.region, ...(raw.region || {}) } };
+    merged.excludedStations = Array.isArray(merged.excludedStations) ? [...new Set(merged.excludedStations.map(x => String(x).trim().toUpperCase()).filter(Boolean))] : [];
+    merged.minStations = Number(merged.minStations);
+    merged.maxStations = Number(merged.maxStations);
+    if (!Number.isInteger(merged.minStations) || merged.minStations < 3 || merged.minStations > 20) merged.minStations = DEFAULT_SETTINGS.minStations;
+    if (!Number.isInteger(merged.maxStations) || merged.maxStations < merged.minStations || merged.maxStations > 28) merged.maxStations = Math.max(12, merged.minStations);
+    if (!["satellite", "topographic"].includes(merged.mapBaseLayer)) merged.mapBaseLayer = "satellite";
+    return validateClientSettings(merged);
+  } catch (_) {
+    return { ...DEFAULT_SETTINGS, region: { ...DEFAULT_SETTINGS.region }, excludedStations: [] };
+  }
+}
+function saveSettingsToStorage(settings) {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); }
+  catch (_) { toast("No se pudieron guardar las preferencias en este navegador."); }
+}
 const state = {
   stations: [],
   selected: new Set(),
@@ -10,6 +58,8 @@ const state = {
   stationLayer: null,
   solutionLayer: null,
   detectionLayer: null,
+  mapLayers: null,
+  settings: loadSettings(),
   monitor: {
     running: false,
     socket: null,
@@ -30,6 +80,7 @@ const state = {
     minStations: 4,
     maxStations: 12,
     association: { stations: 0, minimum: 4, maximum: 12, picks: 0 },
+    excludedStations: new Set(loadSettings().excludedStations),
   },
 };
 
@@ -534,8 +585,9 @@ function initMap() {
       attribution: `&copy; ${esriLink} · Sources: Esri, TomTom, Garmin, FAO, NOAA, USGS, OpenStreetMap contributors, and the GIS User Community`,
     }
   );
-  // Satellite is the default; the user can switch to the topographic reference map.
-  satellite.addTo(state.map);
+  // Restore the user's saved basemap preference after each page load.
+  state.mapLayers = { satellite, topographic };
+  (state.settings.mapBaseLayer === "topographic" ? topographic : satellite).addTo(state.map);
   L.control.layers(
     { "Satélite": satellite, "Topográfico": topographic },
     null,
@@ -569,16 +621,18 @@ function renderMap(forceFit = false) {
     const id = stationId(station);
     const live = state.monitor.stationState.get(id);
     const receivedAt = live?.lastTrace ? new Date(live.lastTrace).getTime() : 0;
-    const receiving = receivedAt && now - receivedAt < 120000;
-    const reportedActive = station.status === "activo" && Number(station.latencySeconds) <= 180;
-    const color = receiving ? "#28c78b" : reportedActive ? "#f4bc52" : "#7f909d";
+    const excluded = state.monitor.excludedStations.has(id);
+    const receiving = !excluded && receivedAt && now - receivedAt < 120000;
+    const reportedActive = !excluded && station.status === "activo" && Number(station.latencySeconds) <= 180;
+    if (!excluded && !state.settings.showInactiveStations && !receiving && !reportedActive) return;
+    const color = excluded ? "#697681" : receiving ? "#28c78b" : reportedActive ? "#f4bc52" : "#7f909d";
     const marker = L.circleMarker([lat, lon], {
-      radius: receiving ? 6 : reportedActive ? 5 : 3.5,
+      radius: excluded ? 3 : receiving ? 6 : reportedActive ? 5 : 3.5,
       color: color,
       fillColor: color,
-      fillOpacity: receiving ? 0.95 : reportedActive ? 0.78 : 0.55,
+      fillOpacity: excluded ? 0.35 : receiving ? 0.95 : reportedActive ? 0.78 : 0.55,
       weight: receiving ? 2 : 1,
-    }).bindPopup(`<div class="map-popup"><strong>${escapeHtml(id)}</strong><br>${lat.toFixed(3)}°, ${lon.toFixed(3)}°<br>${receiving ? `Recibiendo ${escapeHtml(live.channel || "datos")}` : reportedActive ? `Reportada activa · ${Math.round(station.latencySeconds)} s` : "Sin recepción reciente"}<br><span>${(station.channels || []).map(c => escapeHtml(c.channel)).join(" · ")}</span></div>`);
+    }).bindPopup(`<div class="map-popup"><strong>${escapeHtml(id)}</strong><br>${lat.toFixed(3)}°, ${lon.toFixed(3)}°<br>${excluded ? "Excluida para adquisición" : receiving ? `Recibiendo ${escapeHtml(live.channel || "datos")}` : reportedActive ? `Reportada activa · ${Math.round(station.latencySeconds)} s` : "Sin recepción reciente"}<br><span>${(station.channels || []).map(c => escapeHtml(c.channel)).join(" · ")}</span></div>`);
     marker.on("click", () => {
       state.monitor.focusStation = id;
       renderMonitorTraces();
@@ -686,7 +740,6 @@ function exportSolution() {
   if (!state.solution) return toast("Todavía no hay una solución para exportar.");
   const payload = {
     application: "SismoAnálisis Chile",
-    applicationVersion: "0.9.0",
     generatedAtUTC: new Date().toISOString(),
     source: "CSN FDSN Web Services",
     timeWindowUTC: { start: $("startTime").value, end: $("endTime").value },
@@ -723,11 +776,181 @@ function setMonitorUi(running) {
   if ($("maxStationDetections")) $("maxStationDetections").disabled = running;
 }
 
+function applySettingsToForm() {
+  const cfg = state.settings;
+  const fields = {
+    cfgMinLat: cfg.region.minlatitude, cfgMaxLat: cfg.region.maxlatitude,
+    cfgMinLon: cfg.region.minlongitude, cfgMaxLon: cfg.region.maxlongitude,
+    cfgSeedStations: cfg.maxSeedLinkStations, cfgFdsnStations: cfg.maxFdsnStations,
+    cfgFdsnPoll: cfg.fdsnPollIntervalSeconds, cfgFdsnWindow: cfg.fdsnWindowSeconds,
+    cfgFdsnDelay: cfg.fdsnDelaySeconds, cfgFilterLow: cfg.filterLowHz,
+    cfgFilterHigh: cfg.filterHighHz, cfgSta: cfg.staSeconds, cfgLta: cfg.ltaSeconds,
+    cfgTriggerOn: cfg.triggerOn, cfgTriggerOff: cfg.triggerOff,
+    cfgCandidateRatio: cfg.minimumCandidateRatio, cfgAssociationWindow: cfg.associationWindowSeconds,
+    cfgMaxRms: cfg.maximumRmsSeconds, cfgMaxGap: cfg.maximumAzimuthalGapDegrees,
+    cfgMinStations: cfg.minStations, cfgMaxStations: cfg.maxStations,
+    cfgMapLayer: cfg.mapBaseLayer, cfgNotifyMagnitude: cfg.notificationMinMagnitude,
+    cfgMagnitudeThreshold: cfg.magnitudeSwitchThreshold,
+  };
+  Object.entries(fields).forEach(([id, value]) => { if ($(id)) $(id).value = String(value); });
+  const magnitudeThreshold = Number(cfg.magnitudeSwitchThreshold || 4.5).toFixed(1);
+  if ($("mlBranchThreshold")) $("mlBranchThreshold").textContent = `ML preliminar < ${magnitudeThreshold}`;
+  if ($("mwBranchThreshold")) $("mwBranchThreshold").textContent = `ML preliminar ≥ ${magnitudeThreshold}`;
+  if ($("magnitudeThresholdNote")) $("magnitudeThresholdNote").textContent = `El umbral ${magnitudeThreshold} es configurable y operativo para esta aplicación; no es un corte oficial del CSN.`;
+  if ($("cfgSeedlinkEnabled")) $("cfgSeedlinkEnabled").checked = cfg.seedlinkEnabled;
+  if ($("cfgShowInactive")) $("cfgShowInactive").checked = cfg.showInactiveStations;
+  if ($("cfgNotifications")) $("cfgNotifications").checked = cfg.desktopNotifications;
+  if ($("minStationDetections")) $("minStationDetections").value = String(cfg.minStations);
+  if ($("maxStationDetections")) $("maxStationDetections").value = String(cfg.maxStations);
+}
+function readSettingsForm() {
+  const number = id => Number($(id).value);
+  return {
+    ...state.settings,
+    region: { minlatitude: number("cfgMinLat"), maxlatitude: number("cfgMaxLat"), minlongitude: number("cfgMinLon"), maxlongitude: number("cfgMaxLon") },
+    maxSeedLinkStations: number("cfgSeedStations"), maxFdsnStations: number("cfgFdsnStations"),
+    fdsnPollIntervalSeconds: number("cfgFdsnPoll"), fdsnWindowSeconds: number("cfgFdsnWindow"),
+    fdsnDelaySeconds: number("cfgFdsnDelay"), seedlinkEnabled: $("cfgSeedlinkEnabled").checked,
+    filterLowHz: number("cfgFilterLow"), filterHighHz: number("cfgFilterHigh"),
+    staSeconds: number("cfgSta"), ltaSeconds: number("cfgLta"),
+    triggerOn: number("cfgTriggerOn"), triggerOff: number("cfgTriggerOff"),
+    minimumCandidateRatio: number("cfgCandidateRatio"),
+    associationWindowSeconds: number("cfgAssociationWindow"), maximumRmsSeconds: number("cfgMaxRms"),
+    maximumAzimuthalGapDegrees: number("cfgMaxGap"), minStations: number("cfgMinStations"),
+    maxStations: number("cfgMaxStations"), mapBaseLayer: $("cfgMapLayer").value,
+    notificationMinMagnitude: number("cfgNotifyMagnitude"),
+    magnitudeSwitchThreshold: number("cfgMagnitudeThreshold"),
+    showInactiveStations: $("cfgShowInactive").checked,
+    desktopNotifications: $("cfgNotifications").checked,
+  };
+}
+function validateClientSettings(cfg) {
+  const numeric = [cfg.region.minlatitude,cfg.region.maxlatitude,cfg.region.minlongitude,cfg.region.maxlongitude,
+    cfg.maxSeedLinkStations,cfg.maxFdsnStations,cfg.fdsnPollIntervalSeconds,cfg.fdsnWindowSeconds,cfg.fdsnDelaySeconds,
+    cfg.filterLowHz,cfg.filterHighHz,cfg.staSeconds,cfg.ltaSeconds,cfg.triggerOn,cfg.triggerOff,cfg.minimumCandidateRatio,
+    cfg.associationWindowSeconds,cfg.maximumRmsSeconds,cfg.maximumAzimuthalGapDegrees,cfg.minStations,cfg.maxStations,cfg.notificationMinMagnitude,cfg.magnitudeSwitchThreshold];
+  if (numeric.some(value => !Number.isFinite(Number(value)))) throw new Error("Completa todos los parámetros con valores numéricos válidos.");
+  if (!(cfg.region.minlatitude < cfg.region.maxlatitude && cfg.region.minlongitude < cfg.region.maxlongitude && cfg.region.minlatitude >= -90 && cfg.region.maxlatitude <= 90 && cfg.region.minlongitude >= -180 && cfg.region.maxlongitude <= 180)) throw new Error("La región geográfica no es válida.");
+  const integerSettings = [cfg.maxSeedLinkStations,cfg.maxFdsnStations,cfg.fdsnPollIntervalSeconds,cfg.fdsnWindowSeconds,cfg.fdsnDelaySeconds,cfg.associationWindowSeconds,cfg.minStations,cfg.maxStations];
+  if (integerSettings.some(value => !Number.isInteger(Number(value)))) throw new Error("Los límites de estaciones y tiempos deben ser números enteros.");
+  if (cfg.maxSeedLinkStations < 4 || cfg.maxSeedLinkStations > 28 || cfg.maxFdsnStations < 4 || cfg.maxFdsnStations > 12) throw new Error("Los límites de estaciones deben estar dentro de los rangos indicados.");
+  if (cfg.fdsnPollIntervalSeconds < 30 || cfg.fdsnPollIntervalSeconds > 180 || cfg.fdsnWindowSeconds < 30 || cfg.fdsnWindowSeconds > 180 || cfg.fdsnDelaySeconds < 5 || cfg.fdsnDelaySeconds > 45 || cfg.fdsnWindowSeconds <= cfg.fdsnDelaySeconds) throw new Error("Revisa los intervalos y el retardo FDSN.");
+  if (cfg.filterLowHz < 0.05 || cfg.filterLowHz > 5 || cfg.filterHighHz < 1 || cfg.filterHighHz > 20 || cfg.filterLowHz >= cfg.filterHighHz) throw new Error("El filtro debe tener frecuencias válidas y la superior mayor que la inferior.");
+  if (cfg.staSeconds < 0.2 || cfg.staSeconds > 2 || cfg.ltaSeconds < 4 || cfg.ltaSeconds > 30 || cfg.ltaSeconds <= cfg.staSeconds) throw new Error("Las ventanas LTA y STA no son válidas.");
+  if (cfg.triggerOn < 2 || cfg.triggerOn > 10 || cfg.triggerOff < 1 || cfg.triggerOff > 4 || cfg.triggerOff >= cfg.triggerOn) throw new Error("Los umbrales STA/LTA no son válidos.");
+  if (cfg.minimumCandidateRatio < 2.5 || cfg.minimumCandidateRatio > 10) throw new Error("La relación STA/LTA mínima debe estar entre 2,5 y 10.");
+  if (cfg.minStations < 3 || cfg.minStations > 20 || cfg.maxStations < cfg.minStations || cfg.maxStations > 28) throw new Error("El mínimo y máximo de estaciones no son compatibles.");
+  if (cfg.associationWindowSeconds < 90 || cfg.associationWindowSeconds > 210 || cfg.maximumRmsSeconds < 0.8 || cfg.maximumRmsSeconds > 4 || cfg.maximumAzimuthalGapDegrees < 120 || cfg.maximumAzimuthalGapDegrees > 300) throw new Error("Los límites de calidad de localización están fuera de rango.");
+  if (cfg.minimumCandidateRatio < 2.5 || cfg.minimumCandidateRatio > 10 || cfg.notificationMinMagnitude < 2 || cfg.notificationMinMagnitude > 9.5 || cfg.magnitudeSwitchThreshold < 3.5 || cfg.magnitudeSwitchThreshold > 6.5) throw new Error("Los umbrales de detección y magnitud están fuera de rango.");
+  return cfg;
+}
+function openSettings() {
+  applySettingsToForm();
+  const dialog = $("settingsDialog");
+  if (dialog && !dialog.open) dialog.showModal();
+}
+function saveSettings() {
+  try {
+    const cfg = validateClientSettings(readSettingsForm());
+    state.settings = cfg;
+    state.monitor.excludedStations = new Set(cfg.excludedStations || []);
+    saveSettingsToStorage(cfg);
+    $("minStationDetections").value = String(cfg.minStations);
+    $("maxStationDetections").value = String(cfg.maxStations);
+    if (!state.monitor.running) {
+      state.monitor.minStations = cfg.minStations;
+      state.monitor.maxStations = cfg.maxStations;
+      state.monitor.association.minimum = cfg.minStations;
+      state.monitor.association.maximum = cfg.maxStations;
+    }
+    if (state.mapLayers && state.map) {
+      const current = cfg.mapBaseLayer === "topographic" ? state.mapLayers.topographic : state.mapLayers.satellite;
+      const other = cfg.mapBaseLayer === "topographic" ? state.mapLayers.satellite : state.mapLayers.topographic;
+      if (state.map.hasLayer(other)) state.map.removeLayer(other);
+      if (!state.map.hasLayer(current)) current.addTo(state.map);
+    }
+    updateAssociationOverlay();
+    renderMap();
+    renderMonitorStationStatus();
+    $("settingsDialog").close();
+    toast(state.monitor.running
+      ? "Configuración guardada. Los parámetros de adquisición y detección se aplicarán al reiniciar el monitor."
+      : "Configuración guardada en este navegador.");
+    if (cfg.desktopNotifications && "Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+}
+function exportSettings() {
+  const blob = new Blob([JSON.stringify(state.settings, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = "configuracion-sismoanalisis.json";
+  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+}
+function importSettingsFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const imported = JSON.parse(String(reader.result || "{}"));
+      const data = validateClientSettings({ ...DEFAULT_SETTINGS, ...imported, region: { ...DEFAULT_SETTINGS.region, ...(imported.region || {}) } });
+      state.settings = data; saveSettingsToStorage(data); applySettingsToForm(); toast("Configuración importada. Pulsa Guardar configuración para aplicarla.");
+    } catch (error) { toast(`No se pudo importar la configuración: ${error.message}`); }
+  };
+  reader.readAsText(file);
+}
+function restoreDefaultSettings() {
+  state.settings = { ...DEFAULT_SETTINGS, region: { ...DEFAULT_SETTINGS.region }, excludedStations: [] };
+  applySettingsToForm(); toast("Valores predeterminados cargados. Guarda para confirmarlos.");
+}
+function restoreMonitorHistory() {
+  try {
+    const history = JSON.parse(localStorage.getItem(HISTORY_KEY) || "{}");
+    state.monitor.events = Array.isArray(history.events) ? history.events.slice(0, 50) : [];
+    state.monitor.picks = Array.isArray(history.picks) ? history.picks.slice(0, 300) : [];
+    state.monitor.activeEventId = state.monitor.events[0]?.id || null;
+  } catch (_) { state.monitor.events = []; state.monitor.picks = []; }
+}
+function persistMonitorHistory() {
+  try {
+    const events = state.monitor.events.slice(0, 50).map(event => ({
+      ...event,
+      picks: (event.picks || []).slice(0, 40),
+    }));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify({ events, picks: state.monitor.picks.slice(0, 300) }));
+  } catch (_) { /* Browser storage may be full; export remains available. */ }
+}
+function notifyEventMagnitude(event) {
+  const magnitude = event?.magnitude;
+  const preferred = magnitude?.preferred;
+  const value = preferred && magnitude?.[preferred]?.value != null ? Number(magnitude[preferred].value) : null;
+  if (!state.settings.desktopNotifications || value == null || value < state.settings.notificationMinMagnitude) return;
+  if ("Notification" in window && Notification.permission === "granted") {
+    try { new Notification(`Evento sísmico preliminar · ${preferred} ${value.toFixed(1)}`, { body: `${Number(event.solution?.latitude).toFixed(2)}°, ${Number(event.solution?.longitude).toFixed(2)}° · ${event.stationCount || 0} estaciones` }); } catch (_) {}
+  }
+}
+
 function monitorWsUrl() {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+  const cfg = state.settings;
   const params = new URLSearchParams({
-    minStations: String(state.monitor.minStations),
-    maxStations: String(state.monitor.maxStations),
+    minStations: String(state.monitor.minStations), maxStations: String(state.monitor.maxStations),
+    minlatitude: String(cfg.region.minlatitude), maxlatitude: String(cfg.region.maxlatitude),
+    minlongitude: String(cfg.region.minlongitude), maxlongitude: String(cfg.region.maxlongitude),
+    seedlinkEnabled: String(cfg.seedlinkEnabled), maxSeedLinkStations: String(cfg.maxSeedLinkStations),
+    maxFdsnStations: String(cfg.maxFdsnStations), fdsnPollIntervalSeconds: String(cfg.fdsnPollIntervalSeconds),
+    fdsnWindowSeconds: String(cfg.fdsnWindowSeconds), fdsnDelaySeconds: String(cfg.fdsnDelaySeconds),
+    filterLowHz: String(cfg.filterLowHz), filterHighHz: String(cfg.filterHighHz),
+    staSeconds: String(cfg.staSeconds), ltaSeconds: String(cfg.ltaSeconds),
+    triggerOn: String(cfg.triggerOn), triggerOff: String(cfg.triggerOff),
+    minimumCandidateRatio: String(cfg.minimumCandidateRatio),
+    associationWindowSeconds: String(cfg.associationWindowSeconds),
+    maximumRmsSeconds: String(cfg.maximumRmsSeconds),
+    maximumAzimuthalGapDegrees: String(cfg.maximumAzimuthalGapDegrees),
+    magnitudeSwitchThreshold: String(cfg.magnitudeSwitchThreshold),
+    excludedStations: (cfg.excludedStations || []).join(","),
   });
   return `${scheme}//${location.host}/ws/monitor?${params.toString()}`;
 }
@@ -743,6 +966,9 @@ function validateStationThresholds() {
   }
   state.monitor.minStations = minValue;
   state.monitor.maxStations = maxValue;
+  state.settings.minStations = minValue;
+  state.settings.maxStations = maxValue;
+  saveSettingsToStorage(state.settings);
   state.monitor.association.minimum = minValue;
   state.monitor.association.maximum = maxValue;
   updateAssociationOverlay();
@@ -776,9 +1002,9 @@ function startMonitor() {
   state.monitor.mode = "";
   state.monitor.stations = [];
   state.monitor.stationState.clear();
-  state.monitor.picks = [];
-  state.monitor.events = [];
-  state.monitor.activeEventId = null;
+  // Keep the local event archive across monitor sessions; only live telemetry is reset.
+  state.monitor.picks = state.monitor.picks.filter(p => Date.now() - new Date(p.time).getTime() < 24 * 3600 * 1000).slice(0, 300);
+  state.monitor.activeEventId = state.monitor.events[0]?.id || null;
   state.monitor.traces.clear();
   state.monitor.cycles = 0;
   state.monitor.lastReceived = null;
@@ -844,6 +1070,7 @@ function stopMonitor() {
   setMonitorUi(false);
   $("monitorModeBadge").textContent = "DETENIDO";
   $("monitorModeBadge").className = "monitor-mode-badge";
+  persistMonitorHistory();
   setStatus("monitorStatus", `Monitor detenido. Estaciones descubiertas: ${state.monitor.stations.length}; fases candidatas: ${state.monitor.picks.length}; eventos preliminares: ${state.monitor.events.length}.`, "");
 }
 
@@ -891,7 +1118,7 @@ function handleMonitorMessage(message) {
   if (type === "trace") {
     const id = `${message.network}.${message.station}`;
     state.monitor.traces.set(id, message);
-    state.monitor.stationState.set(id, { lastTrace: message.end, channel: message.channel, status: "activo" });
+    state.monitor.stationState.set(id, { lastTrace: message.end, channel: message.channel, status: "activo", ratioPeak: message.ratioPeak || 0 });
     state.monitor.lastReceived = new Date().toISOString();
     const lastRender = Date.now() - state.monitor.lastMapRender > 4000;
     if (lastRender) {
@@ -911,6 +1138,7 @@ function handleMonitorMessage(message) {
     const duplicate = state.monitor.picks.some((old) => old.network === pick.network && old.station === pick.station && old.phase === pick.phase && Math.abs(new Date(old.time).getTime() - when) <= 5000);
     if (!duplicate) state.monitor.picks.unshift({ ...pick, confirmed: false });
     state.monitor.picks = state.monitor.picks.slice(0, 300);
+    persistMonitorHistory();
     updateMonitorMetrics();
     setStatus("monitorStatus", `Candidato ${pick.phase} en ${pick.network}.${pick.station} · ${fmtTime(pick.time)}. Esperando asociación con otras estaciones.`, "success");
     renderMonitorStationStatus();
@@ -923,6 +1151,7 @@ function handleMonitorMessage(message) {
     else state.monitor.events.unshift(message.event);
     state.monitor.events = state.monitor.events.slice(0, 50);
     state.monitor.activeEventId = message.event.id;
+    persistMonitorHistory();
     state.solution = message.event.solution;
     renderMonitorHistory();
     renderActiveEventPanel();
@@ -936,6 +1165,8 @@ function handleMonitorMessage(message) {
     const event = state.monitor.events.find(row => row.id === message.eventId);
     if (event) {
       event.magnitude = message.magnitude || {};
+      persistMonitorHistory();
+      notifyEventMagnitude(event);
       if (state.monitor.activeEventId === event.id || !state.monitor.activeEventId) {
         state.monitor.activeEventId = event.id;
       }
@@ -1000,26 +1231,64 @@ function renderMonitorStationStatus() {
   const host = $("monitorStationStatus");
   const rows = state.monitor.stations || [];
   if (!rows.length) {
-    host.innerHTML = '<div class="monitor-empty">Las estaciones descubiertas aparecerán al iniciar el monitor.</div>';
+    host.innerHTML = '<div class="monitor-empty">Esperando el descubrimiento automático de estaciones.</div>';
+    if ($("stationManagerShown")) $("stationManagerShown").textContent = "0 visibles";
     return;
   }
+  const query = ($("monitorStationSearch")?.value || "").trim().toLowerCase();
+  const filter = $("monitorStationFilter")?.value || "all";
   const sorted = [...rows].sort((a, b) => {
-    const aa = state.monitor.stationState.has(`${a.network}.${a.station}`) ? 0 : a.status === "activo" ? 1 : 2;
-    const bb = state.monitor.stationState.has(`${b.network}.${b.station}`) ? 0 : b.status === "activo" ? 1 : 2;
+    const aa = state.monitor.stationState.has(stationId(a)) ? 0 : a.status === "activo" ? 1 : 2;
+    const bb = state.monitor.stationState.has(stationId(b)) ? 0 : b.status === "activo" ? 1 : 2;
     return aa - bb || String(a.network).localeCompare(String(b.network)) || String(a.station).localeCompare(String(b.station));
   });
-  host.innerHTML = sorted.slice(0, 45).map((row) => {
-    const id = `${row.network}.${row.station}`;
+  const filtered = sorted.filter(row => {
+    const id = stationId(row);
+    const live = state.monitor.stationState.get(id);
+    const age = live?.lastTrace ? Date.now() - new Date(live.lastTrace).getTime() : Infinity;
+    const receiving = age < 120000;
+    const reported = row.status === "activo";
+    const excluded = state.monitor.excludedStations.has(id);
+    const matchesText = !query || `${id} ${row.network} ${row.station}`.toLowerCase().includes(query);
+    const matchesFilter = filter === "all" || (filter === "excluded" && excluded) || (filter === "receiving" && receiving && !excluded) || (filter === "reported" && reported && !receiving && !excluded) || (filter === "quiet" && !receiving && !reported && !excluded);
+    return matchesText && matchesFilter;
+  });
+  if ($("stationManagerShown")) $("stationManagerShown").textContent = `${filtered.length} visibles de ${rows.length}`;
+  if ($("stationManagerExcluded")) $("stationManagerExcluded").textContent = `${state.monitor.excludedStations.size} excluidas`;
+  host.innerHTML = filtered.slice(0, 150).map(row => {
+    const id = stationId(row);
     const live = state.monitor.stationState.get(id);
     const liveAge = live?.lastTrace ? Date.now() - new Date(live.lastTrace).getTime() : Infinity;
-    const active = Boolean(live && liveAge < 120000);
-    const stale = !active && row.status === "activo";
-    const status = active ? `RECIBIENDO · ${escapeHtml(live.channel)}` : stale ? `CSN · ${Math.round(row.latencySeconds)} s` : "ESPERANDO DATOS";
-    const cls = active ? "candidate" : stale ? "quiet" : "problem";
-    const latency = row.latencySeconds == null ? "latencia —" : `latencia ${Math.round(row.latencySeconds)} s`;
-    return `<div class="monitor-station-row"><span><strong>${escapeHtml(id)}</strong><small>${Number(row.latitude).toFixed(2)}°, ${Number(row.longitude).toFixed(2)}° · ${latency}</small></span><span class="monitor-station-pill ${cls}">${status}</span></div>`;
-  }).join("");
+    const receiving = liveAge < 120000;
+    const excluded = state.monitor.excludedStations.has(id);
+    const reported = row.status === "activo";
+    const status = excluded ? "EXCLUIDA" : receiving ? `RECIBIENDO · ${escapeHtml(live.channel)}` : reported ? `CSN · ${Math.round(row.latencySeconds || 0)} s` : "SIN RECEPCIÓN";
+    const cls = excluded ? "excluded" : receiving ? "candidate" : reported ? "quiet" : "problem";
+    const latency = live?.lastTrace ? `${Math.max(0, liveAge / 1000).toFixed(1)} s` : row.latencySeconds == null ? "latencia —" : `${Math.round(row.latencySeconds)} s · CSN`;
+    return `<div class="monitor-station-row ${excluded ? "station-excluded" : ""}">
+      <button type="button" class="station-row-main" data-inspect-station="${escapeHtml(id)}"><span><strong>${escapeHtml(id)}</strong><small>${Number(row.latitude).toFixed(2)}°, ${Number(row.longitude).toFixed(2)}° · ${latency}</small></span><span class="monitor-station-pill ${cls}">${status}</span></button>
+      <button type="button" class="station-row-toggle" data-toggle-station="${escapeHtml(id)}" aria-label="${excluded ? "Reincorporar" : "Excluir"} ${escapeHtml(id)}">${excluded ? "＋" : "−"}</button>
+    </div>`;
+  }).join("") || '<div class="monitor-empty">No hay estaciones que coincidan con el filtro actual.</div>';
+  host.querySelectorAll("[data-inspect-station]").forEach(button => button.addEventListener("click", () => {
+    const id = button.dataset.inspectStation;
+    const row = state.monitor.stations.find(item => stationId(item) === id);
+    if (row && state.map) state.map.flyTo([row.latitude, row.longitude], Math.max(state.map.getZoom(), 6), { duration: 0.55 });
+    showStationInspector(id);
+  }));
+  host.querySelectorAll("[data-toggle-station]").forEach(button => button.addEventListener("click", () => toggleStationExclusion(button.dataset.toggleStation)));
 }
+function toggleStationExclusion(id) {
+  if (state.monitor.excludedStations.has(id)) state.monitor.excludedStations.delete(id);
+  else state.monitor.excludedStations.add(id);
+  state.settings.excludedStations = [...state.monitor.excludedStations].sort();
+  saveSettingsToStorage(state.settings);
+  renderMonitorStationStatus();
+  renderMap();
+  if (!$("stationInspector").classList.contains("hidden") && $("stationInspectorCode").textContent === id) showStationInspector(id);
+  toast(state.monitor.running ? "Preferencia guardada; la exclusión se aplicará al reiniciar el monitor." : "Estado de inclusión de estación actualizado.");
+}
+
 
 function renderMonitorTraces() {
   const host = $("monitorLiveTraces");
@@ -1035,8 +1304,15 @@ function renderMonitorTraces() {
     const max = Math.max(1e-12, ...samples.map(v => Math.abs(Number(v) || 0)));
     const points = samples.map((v, i) => `${(i / Math.max(1, samples.length - 1) * 240).toFixed(1)},${(20 - (Number(v) / max) * 17).toFixed(1)}`).join(" ");
     const channelClass = String(trace.channel).endsWith("Z") ? "z" : "h";
-    return `<article class="monitor-trace-row"><div class="monitor-trace-title"><strong>${escapeHtml(id)}</strong><span>${escapeHtml(trace.channel)} · ${Number(trace.sampleRate).toFixed(0)} Hz</span></div><svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-label="Traza reciente ${escapeHtml(id)}"><line x1="0" y1="20" x2="240" y2="20"></line><polyline class="${channelClass}" points="${points}"></polyline></svg><div class="monitor-trace-foot"><span>Pico: ${Number(trace.peak).toExponential(2)} cuentas</span><span>${escapeHtml(fmtTime(trace.end))}</span></div></article>`;
+    return `<article class="monitor-trace-row" data-trace-station="${escapeHtml(id)}" role="button" tabindex="0" aria-label="Abrir inspector de estación ${escapeHtml(id)}"><div class="monitor-trace-title"><strong>${escapeHtml(id)}</strong><span>${escapeHtml(trace.channel)} · ${Number(trace.sampleRate).toFixed(0)} Hz</span></div><svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-label="Traza reciente ${escapeHtml(id)}"><line x1="0" y1="20" x2="240" y2="20"></line><polyline class="${channelClass}" points="${points}"></polyline></svg><div class="monitor-trace-foot"><span>Pico: ${Number(trace.peak).toExponential(2)} cuentas</span><span>${escapeHtml(fmtTime(trace.end))}</span></div></article>`;
   }).join("");
+  host.querySelectorAll("[data-trace-station]").forEach(row => {
+    const open = () => showStationInspector(row.dataset.traceStation);
+    row.addEventListener("click", open);
+    row.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+    });
+  });
 }
 
 function renderMonitorHistory() {
@@ -1137,20 +1413,35 @@ function showStationInspector(id) {
   if (!panel || !station) return;
   const live = state.monitor.stationState.get(id);
   const trace = state.monitor.traces.get(id);
+  const excluded = state.monitor.excludedStations.has(id);
   $("stationInspectorCode").textContent = id;
-  $("stationInspectorStatus").textContent = live ? "RECIBIENDO" : station.status === "activo" ? "ACTIVA REPORTADA" : "SIN RECEPCIÓN";
+  $("stationInspectorStatus").textContent = excluded ? "EXCLUIDA" : live ? "RECIBIENDO" : station.status === "activo" ? "ACTIVA REPORTADA" : "SIN RECEPCIÓN";
   $("stationInspectorCoordinates").textContent = `${Number(station.latitude).toFixed(4)}° · ${Number(station.longitude).toFixed(4)}° · ${Number(station.elevation || 0).toFixed(0)} m s.n.m.`;
   $("stationInspectorChannel").textContent = trace?.channel || live?.channel || "—";
   const age = live?.lastTrace ? Math.max(0, (Date.now() - new Date(live.lastTrace).getTime()) / 1000) : null;
   $("stationInspectorLatency").textContent = age == null ? (station.latencySeconds == null ? "—" : `${Math.round(station.latencySeconds)} s · CSN`) : `${age.toFixed(1)} s`;
   $("stationInspectorWaveMeta").textContent = trace ? `${Number(trace.sampleRate).toFixed(0)} Hz · ${fmtTime(trace.end)}` : "Esperando señal";
-  const samples = trace?.samples || [];
-  const max = Math.max(1e-12, ...samples.map(v => Math.abs(Number(v) || 0)));
-  const points = samples.length ? samples.map((v, i) => `${(i / Math.max(1, samples.length - 1) * 260).toFixed(1)},${(27 - (Number(v) / max) * 22).toFixed(1)}`).join(" ") : "0,27 260,27";
-  $("stationInspectorWave").setAttribute("points", points);
-  $("stationInspectorWave").setAttribute("stroke", trace ? "#a73a00" : "#94a3b8");
+  $("stationInspectorFilterMeta").textContent = `${Number(state.settings.filterLowHz).toFixed(2)}–${Number(state.settings.filterHighHz).toFixed(1)} Hz`;
+  const setPolyline = (id, source, maxScale, color) => {
+    const values = source || [];
+    const maximum = Math.max(maxScale || 1e-12, ...values.map(v => Math.abs(Number(v) || 0)));
+    const points = values.length ? values.map((v, i) => `${(i / Math.max(1, values.length - 1) * 260).toFixed(1)},${(27 - (Number(v) / maximum) * 22).toFixed(1)}`).join(" ") : "0,27 260,27";
+    $(id).setAttribute("points", points);
+    $(id).setAttribute("stroke", values.length ? color : "#94a3b8");
+  };
+  setPolyline("stationInspectorWave", trace?.samples, 1e-12, "#a73a00");
+  setPolyline("stationInspectorFilteredWave", trace?.filteredSamples || trace?.samples, 1e-12, "#087f83");
+  const ratios = trace?.ratioSamples || [];
+  const ratioMax = Math.max(5, Number(trace?.triggerOn || state.settings.triggerOn) * 1.5, ...ratios.map(v => Number(v) || 0));
+  const ratioPoints = ratios.length ? ratios.map((v, i) => `${(i / Math.max(1, ratios.length - 1) * 260).toFixed(1)},${(48 - Math.min(1, Number(v) / ratioMax) * 43).toFixed(1)}`).join(" ") : "0,48 260,48";
+  $("stationInspectorRatioWave").setAttribute("points", ratioPoints);
+  $("stationInspectorRatioMeta").textContent = `Pico ${Number(trace?.ratioPeak || 0).toFixed(2)} · umbral ${Number(trace?.triggerOn || state.settings.triggerOn).toFixed(1)}`;
+  const lastPick = state.monitor.picks.filter(p => `${p.network}.${p.station}` === id).sort((a,b) => new Date(b.time)-new Date(a.time))[0];
+  $("stationInspectorLastPick").textContent = lastPick ? `Última detección: fase ${lastPick.phase} · ${fmtTime(lastPick.time)} · STA/LTA ${Number(lastPick.candidateRatio || 0).toFixed(2)}` : "Sin detecciones recientes";
+  $("stationInspectorToggleEnabled").textContent = excluded ? "Reincorporar estación" : "Excluir estación";
   panel.classList.remove("hidden");
 }
+
 
 function closeStationInspector() {
   $("stationInspector")?.classList.add("hidden");
@@ -1159,7 +1450,6 @@ function closeStationInspector() {
 function exportMonitorHistory() {
   const payload = {
     application: "SismoAnálisis Chile",
-    version: "0.9.0",
     exportDateUTC: new Date().toISOString(),
     monitoring: {
       startedAtUTC: state.monitor.startedAt,
@@ -1171,7 +1461,7 @@ function exportMonitorHistory() {
     },
     picks: state.monitor.picks,
     events: state.monitor.events,
-    magnitudeMethods: { ML: "Wood-Anderson 0.8 s; amplitudes P/S; <600 km; corrección de atenuación provisional no calibrada en Chile", Mw: "Ajuste espectral Brune omega-square experimental; no es W-phase", Mww: "Solución W-phase publicada en el catálogo de tensores de momento del CSN; emparejada por origen y ubicación, no calculada por esta app", mwwMatchTolerance: { timeSeconds: 120, distanceKm: 100 }, switchThreshold: 4.5, thresholdNote: "El umbral 4.5 es operativo y no está fijado por el artículo del CSN." },
+    magnitudeMethods: { ML: "Wood-Anderson 0.8 s; amplitudes P/S; <600 km; corrección de atenuación provisional no calibrada en Chile", Mw: "Ajuste espectral Brune omega-square experimental; no es W-phase", Mww: "Solución W-phase publicada en el catálogo de tensores de momento del CSN; emparejada por origen y ubicación, no calculada por esta app", mwwMatchTolerance: { timeSeconds: 120, distanceKm: 100 }, switchThreshold: state.settings.magnitudeSwitchThreshold, thresholdNote: `El umbral ${Number(state.settings.magnitudeSwitchThreshold).toFixed(1)} es operativo y configurable; no está fijado por el artículo del CSN.` },
     warning: "Detecciones, magnitudes y localizaciones automáticas experimentales. No usar como alerta temprana ni como catálogo oficial. El respaldo FDSN es por ventanas y no es transmisión continua.",
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
@@ -1213,9 +1503,29 @@ $("maxStationDetections").addEventListener("change", () => {
   validateStationThresholds();
 });
 
+$("settingsButton").addEventListener("click", openSettings);
+$("settingsClose").addEventListener("click", () => $("settingsDialog").close());
+$("settingsCancel").addEventListener("click", () => $("settingsDialog").close());
+$("settingsSave").addEventListener("click", saveSettings);
+$("settingsExport").addEventListener("click", exportSettings);
+$("settingsImportButton").addEventListener("click", () => $("settingsImportFile").click());
+$("settingsImportFile").addEventListener("change", event => importSettingsFile(event.target.files?.[0]));
+$("settingsReset").addEventListener("click", restoreDefaultSettings);
+$("monitorStationSearch").addEventListener("input", renderMonitorStationStatus);
+$("monitorStationFilter").addEventListener("change", renderMonitorStationStatus);
+$("stationInspectorToggleEnabled").addEventListener("click", () => toggleStationExclusion($("stationInspectorCode").textContent));
+restoreMonitorHistory();
+applySettingsToForm();
+state.monitor.minStations = state.settings.minStations;
+state.monitor.maxStations = state.settings.maxStations;
+state.monitor.association.minimum = state.settings.minStations;
+state.monitor.association.maximum = state.settings.maxStations;
+state.monitor.excludedStations = new Set(state.settings.excludedStations || []);
 setDefaultTimes();
 updateMonitorAvailability();
 validateStationThresholds();
+renderMonitorHistory();
+renderActiveEventPanel();
 initMap();
 renderMap();
 renderActiveEventPanel();

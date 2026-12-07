@@ -31,7 +31,7 @@
     <main class="workspace">
       <section class="intro-row">
         <div>
-          <div class="eyebrow">MONITOR SÍSMICO NACIONAL <span class="eyebrow-line"></span> V0.9</div>
+          <div class="eyebrow">MONITOR SÍSMICO NACIONAL <span class="eyebrow-line"></span> RED EN TIEMPO REAL</div>
           <h1>Monitor sísmico <em>nacional</em></h1>
           <p class="intro-copy">Red sismológica, detecciones asociadas y soluciones hipocentrales preliminares en una sola vista operativa.</p>
         </div>
@@ -57,6 +57,7 @@
         <div class="monitor-buttons">
           <button id="startMonitorButton" class="button primary"><span class="button-icon">▶</span> Iniciar monitor</button>
           <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
+          <button id="settingsButton" class="button outline" type="button" aria-haspopup="dialog">⚙ Configuración</button>
         </div>
       </section>
 
@@ -123,8 +124,14 @@
                 <span><small>ÚLTIMO CANAL</small><strong id="stationInspectorChannel">—</strong></span>
                 <span><small>RECEPCIÓN</small><strong id="stationInspectorLatency">—</strong></span>
               </div>
-              <div class="station-inspector-wave"><div><span>TRAZA RECIENTE</span><span id="stationInspectorWaveMeta">Esperando señal</span></div><svg viewBox="0 0 260 54" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="27" x2="260" y2="27"></line><polyline id="stationInspectorWave" points="0,27 260,27"></polyline></svg></div>
-              <button type="button" id="stationInspectorShowTraces" class="floating-card-action">Ver trazas de estación</button>
+              <div class="station-inspector-wave"><div><span>SEÑAL REGISTRADA</span><span id="stationInspectorWaveMeta">Esperando señal</span></div><svg viewBox="0 0 260 54" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="27" x2="260" y2="27"></line><polyline id="stationInspectorWave" points="0,27 260,27"></polyline></svg></div>
+              <div class="station-inspector-wave"><div><span>SEÑAL FILTRADA</span><span id="stationInspectorFilterMeta">Filtro de monitor</span></div><svg viewBox="0 0 260 54" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="27" x2="260" y2="27"></line><polyline id="stationInspectorFilteredWave" points="0,27 260,27"></polyline></svg></div>
+              <div class="station-inspector-wave ratio-wave"><div><span>RELACIÓN STA / LTA</span><span id="stationInspectorRatioMeta">Umbral —</span></div><svg viewBox="0 0 260 54" preserveAspectRatio="none" aria-hidden="true"><line x1="0" y1="45" x2="260" y2="45"></line><line class="ratio-threshold" x1="0" y1="18" x2="260" y2="18"></line><polyline id="stationInspectorRatioWave" points="0,45 260,45"></polyline></svg></div>
+              <div class="station-inspector-last-pick" id="stationInspectorLastPick">Sin detecciones recientes</div>
+              <div class="station-inspector-actions">
+                <button type="button" id="stationInspectorToggleEnabled" class="button outline small">Excluir estación</button>
+                <button type="button" id="stationInspectorShowTraces" class="button outline small">Ver panel de señales</button>
+              </div>
             </aside>
           </div>
           <div class="map-footline"><span>Cartografía: Esri · selector Satélite / Topográfico en el mapa</span><span>Eventos experimentales · no oficiales</span></div>
@@ -137,6 +144,17 @@
           </section>
           <section class="panel network-rail-panel">
             <div class="rail-heading"><div><span class="section-index">03 / ESTACIONES</span><h2>Estado de la red</h2></div><span class="rail-count" id="stationStatusCount">0</span></div>
+            <div class="station-manager-controls">
+              <input id="monitorStationSearch" type="search" placeholder="Buscar red o estación…" aria-label="Buscar estación">
+              <select id="monitorStationFilter" aria-label="Filtrar estado de estaciones">
+                <option value="all">Todas las estaciones</option>
+                <option value="receiving">Recibiendo señal</option>
+                <option value="reported">Activas reportadas</option>
+                <option value="quiet">Sin recepción</option>
+                <option value="excluded">Excluidas</option>
+              </select>
+            </div>
+            <div class="station-manager-summary"><span id="stationManagerShown">0 visibles</span><span id="stationManagerExcluded">0 excluidas</span></div>
             <div id="monitorStationStatus" class="monitor-station-status"><div class="monitor-empty">Esperando el descubrimiento automático de estaciones.</div></div>
           </section>
           <section class="panel traces-rail-panel">
@@ -256,14 +274,14 @@
               <div class="magnitude-method-grid">
                 <article>
                   <strong>ML · Magnitud local</strong>
-                  <span>ML preliminar &lt; 4.5</span>
+                  <span id="mlBranchThreshold">ML preliminar &lt; 4.5</span>
                   <p>Simulación Wood–Anderson de período libre 0,8 s. Usa la amplitud máxima de P/S por estación, selecciona estaciones a distancia epicentral &lt;600 km y promedia amplitudes corregidas. Mínimo interno: 3 estaciones.</p>
                   <code>ML = log₁₀(AWA) + log₁₀(R/100) + 0,00301(R−100) + 3</code>
                   <small>AWA en mm; R hipocentral en km. El término Bakun–Joyner proviene de California central, no es una calibración chilena.</small>
                 </article>
                 <article>
                   <strong>Mw · Modelo de Brune</strong>
-                  <span>ML preliminar ≥ 4.5</span>
+                  <span id="mwBranchThreshold">ML preliminar ≥ 4.5</span>
                   <p>Ajuste del espectro de desplazamiento de ondas S al modelo omega-cuadrado; estima el momento sísmico escalar a partir de Ω₀ y la frecuencia de esquina.</p>
                   <code>Mw = (2/3) log₁₀(M₀ [dyn·cm]) − 10,7</code>
                   <small>Parámetros de fuente/propagación asumidos; no equivale a Mww por fase W.</small>
@@ -276,7 +294,7 @@
                   <small>No se aproxima mediante Brune. Si no existe una solución CSN coincidente, Mww permanece pendiente.</small>
                 </article>
               </div>
-              <p class="magnitude-caveat">El umbral 4,5 es una regla operativa de esta aplicación, no un corte oficial del CSN. Mww solo se muestra cuando existe una solución W-phase publicada y asociada por tiempo/ubicación. Mw Brune es una estimación espectral experimental distinta; nunca se etiqueta como Mww.</p>
+              <p class="magnitude-caveat"><span id="magnitudeThresholdNote">El umbral 4,5 es una regla operativa configurable, no un corte oficial del CSN.</span> Mww solo se muestra cuando existe una solución W-phase publicada y asociada por tiempo/ubicación. Mw Brune es una estimación espectral experimental distinta; nunca se etiqueta como Mww.</p>
               <a class="magnitude-source" href="https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/" target="_blank" rel="noopener">Metodología CSN ↗</a> <span>·</span> <a class="magnitude-source" href="https://www.csn.uchile.cl/focalmechanism/" target="_blank" rel="noopener">Catálogo W-phase CSN ↗</a>
             </div>
           </section>
@@ -293,9 +311,83 @@
 
       </details>
 
-      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Monitor experimental de investigación · v0.9 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
+      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Monitor experimental de investigación · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
     </main>
   </div>
+
+  <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsTitle">
+    <form method="dialog" class="settings-shell">
+      <header class="settings-header">
+        <div><span class="section-index">PREFERENCIAS DEL SISTEMA</span><h2 id="settingsTitle">Configuración del monitor</h2><p>Los cambios se guardan en este navegador y se aplican a la próxima sesión de adquisición.</p></div>
+        <button type="button" id="settingsClose" class="floating-close" aria-label="Cerrar configuración">×</button>
+      </header>
+      <div class="settings-grid">
+        <section class="settings-section">
+          <h3>Región de monitoreo</h3>
+          <p>Delimita el área de estaciones que se incorporarán automáticamente.</p>
+          <div class="settings-fields two">
+            <label>Latitud mínima<input id="cfgMinLat" type="number" step="0.1"></label>
+            <label>Latitud máxima<input id="cfgMaxLat" type="number" step="0.1"></label>
+            <label>Longitud mínima<input id="cfgMinLon" type="number" step="0.1"></label>
+            <label>Longitud máxima<input id="cfgMaxLon" type="number" step="0.1"></label>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>Adquisición de datos</h3>
+          <div class="settings-fields two">
+            <label>Estaciones SeedLink<input id="cfgSeedStations" type="number" min="4" max="28"></label>
+            <label>Estaciones respaldo FDSN<input id="cfgFdsnStations" type="number" min="4" max="12"></label>
+            <label>Intervalo FDSN (s)<input id="cfgFdsnPoll" type="number" min="30" max="180"></label>
+            <label>Ventana FDSN (s)<input id="cfgFdsnWindow" type="number" min="30" max="180"></label>
+            <label>Retardo de datos (s)<input id="cfgFdsnDelay" type="number" min="5" max="45"></label>
+            <label class="settings-check"><input id="cfgSeedlinkEnabled" type="checkbox"><span>Intentar flujo SeedLink antes del respaldo</span></label>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>Detección de señales</h3>
+          <div class="settings-fields two">
+            <label>Filtro inferior (Hz)<input id="cfgFilterLow" type="number" min="0.05" max="5" step="0.05"></label>
+            <label>Filtro superior (Hz)<input id="cfgFilterHigh" type="number" min="1" max="20" step="0.5"></label>
+            <label>Ventana STA (s)<input id="cfgSta" type="number" min="0.2" max="2" step="0.1"></label>
+            <label>Ventana LTA (s)<input id="cfgLta" type="number" min="4" max="30" step="0.5"></label>
+            <label>Umbral de disparo<input id="cfgTriggerOn" type="number" min="2" max="10" step="0.1"></label>
+            <label>Umbral de cierre<input id="cfgTriggerOff" type="number" min="1" max="4" step="0.1"></label>
+            <label>Relación mínima aceptada<input id="cfgCandidateRatio" type="number" min="2.5" max="10" step="0.1"></label>
+          </div>
+        </section>
+        <section class="settings-section">
+          <h3>Asociación y localización</h3>
+          <div class="settings-fields two">
+            <label>Ventana de asociación (s)<input id="cfgAssociationWindow" type="number" min="90" max="210" step="5"></label>
+            <label>RMS máximo aceptado (s)<input id="cfgMaxRms" type="number" min="0.8" max="4" step="0.1"></label>
+            <label>GAP azimutal máximo (°)<input id="cfgMaxGap" type="number" min="120" max="300" step="5"></label>
+            <label>Umbral mínimo de estaciones<select id="cfgMinStations"><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label>
+            <label>Máximo de estaciones por cálculo<select id="cfgMaxStations"><option>6</option><option>8</option><option>10</option><option>12</option><option>16</option><option>20</option><option>24</option><option>28</option></select></label>
+          </div>
+          <small class="settings-note">El mínimo cuenta estaciones únicas con fase P; se exige además una fase S compatible. La calidad geométrica y los residuales se evalúan por separado.</small>
+        </section>
+        <section class="settings-section">
+          <h3>Visualización y avisos</h3>
+          <div class="settings-fields two">
+            <label>Mapa inicial<select id="cfgMapLayer"><option value="satellite">Satélite</option><option value="topographic">Topográfico</option></select></label>
+            <label>Umbral de notificación (M)<input id="cfgNotifyMagnitude" type="number" min="2" max="9.5" step="0.1"></label>
+            <label>Cambio ML → Mw (magnitud)<input id="cfgMagnitudeThreshold" type="number" min="3.5" max="6.5" step="0.1"></label>
+            <label class="settings-check"><input id="cfgShowInactive" type="checkbox"><span>Mostrar estaciones sin recepción</span></label>
+            <label class="settings-check"><input id="cfgNotifications" type="checkbox"><span>Notificaciones de escritorio</span></label>
+          </div>
+        </section>
+      </div>
+      <footer class="settings-footer">
+        <div class="settings-import-export">
+          <button type="button" id="settingsExport" class="button outline small">Exportar ajustes</button>
+          <button type="button" id="settingsImportButton" class="button outline small">Importar ajustes</button>
+          <input type="file" id="settingsImportFile" accept="application/json,.json" hidden>
+          <button type="button" id="settingsReset" class="button outline small">Restablecer</button>
+        </div>
+        <div><button type="button" id="settingsCancel" class="button outline">Cancelar</button><button type="button" id="settingsSave" class="button primary">Guardar configuración</button></div>
+      </footer>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status"></div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
   <script src="/static/app.js"></script>

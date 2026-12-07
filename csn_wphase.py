@@ -21,7 +21,7 @@ import requests
 
 CSN_WPHASE_URL = "https://www.csn.uchile.cl/focalmechanism/"
 CSN_WPHASE_BASE = "https://www.csn.uchile.cl"
-USER_AGENT = "SismoAnalisisChile/0.9 (CSN W-phase catalogue attribution)"
+USER_AGENT = "SismoAnalisisChile (CSN W-phase catalogue attribution)"
 CATALOG_TTL_SECONDS = 180
 DETAIL_TTL_SECONDS = 180
 MAX_MATCH_TIME_SECONDS = 120.0

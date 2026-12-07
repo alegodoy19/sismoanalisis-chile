@@ -10,7 +10,7 @@ import queue
 import socket
 import asyncio
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -29,10 +29,10 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.9 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/monitor"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.9.0")
+app = FastAPI(title="SismoAnálisis Chile")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 from magnitude import estimate_ml, estimate_brune_mw, aggregate_brune_results, wood_anderson_amplitude_mm, select_magnitude_branch, select_preferred_magnitude
@@ -156,8 +156,7 @@ def ready():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.9.0",
-        "ready": True,
+                "ready": True,
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
 
@@ -168,8 +167,7 @@ def health():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.9.0",
-        "ready": True,
+                "ready": True,
         "sourceChecks": "not-run",
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
@@ -186,15 +184,15 @@ def health_sources():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.9"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/monitor"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
-                "version": response.text.strip()[:80] if response.status_code == 200 else None,
+                "serviceVersion": response.text.strip()[:80] if response.status_code == 200 else None,
                 "error": None if response.status_code == 200 else f"HTTP {response.status_code}",
             }
         except requests.RequestException as exc:
-            return name, {"ok": False, "httpStatus": None, "version": None, "error": str(exc)[:180]}
+            return name, {"ok": False, "httpStatus": None, "serviceVersion": None, "error": str(exc)[:180]}
 
     checks: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -203,8 +201,7 @@ def health_sources():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.9.0",
-        "source": "CSN FDSN Web Services",
+                "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
         "station_service": STATION_URL,
@@ -413,37 +410,61 @@ def detect_candidate(trace, phase: str):
         return None
 
 
-def detect_recent_candidate(trace, phase: str, recent_seconds: float = 35.0):
-    """Detect the newest STA/LTA onset in a rolling stream buffer.
+def detect_recent_candidate(
+    trace,
+    phase: str,
+    recent_seconds: float = 35.0,
+    sta_seconds: float = 0.5,
+    lta_seconds: float = 8.0,
+    trigger_on: float = 3.5,
+    trigger_off: float = 1.4,
+):
+    """Detect the newest configurable STA/LTA onset in a rolling stream buffer.
 
     The manual-window detector intentionally returns the earliest arrival in a
-    file. A continuously rolling buffer needs the newest recent onset instead;
-    otherwise an old trigger can mask later events until it leaves the buffer.
+    file. A continuously rolling buffer needs the newest recent onset instead.
+    Detector windows and hysteresis thresholds are supplied by the saved monitor
+    preferences so the configuration actually controls the live processing.
     """
     try:
         from obspy.signal.trigger import classic_sta_lta, trigger_onset
         data = np.asarray(trace.data, dtype=np.float64)
         sr = float(trace.stats.sampling_rate)
-        if len(data) < int(sr * 8) or sr < 2:
+        sta_seconds = float(sta_seconds)
+        lta_seconds = float(lta_seconds)
+        trigger_on = float(trigger_on)
+        trigger_off = float(trigger_off)
+        if not all(math.isfinite(v) for v in (sr, sta_seconds, lta_seconds, trigger_on, trigger_off)):
             return None
-        data = np.nan_to_num(data)
-        sta = max(1, int(0.5 * sr))
-        lta = max(sta + 1, int(8.0 * sr))
+        if sr < 2 or sta_seconds <= 0 or lta_seconds <= sta_seconds or trigger_off >= trigger_on:
+            return None
+        if len(data) < int(math.ceil(sr * (lta_seconds + 2.0))):
+            return None
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+        sta = max(1, int(round(sta_seconds * sr)))
+        lta = max(sta + 1, int(round(lta_seconds * sr)))
         if len(data) <= lta + 2:
             return None
         cft = classic_sta_lta(data, sta, lta)
-        triggers = trigger_onset(cft, 3.5, 1.4)
+        triggers = trigger_onset(cft, trigger_on, trigger_off)
         end_time = trace.stats.endtime
-        min_recent = end_time - recent_seconds
+        try:
+            min_recent = end_time - float(recent_seconds)  # ObsPy UTCDateTime
+        except TypeError:
+            min_recent = end_time - timedelta(seconds=float(recent_seconds))  # datetime test/adapter
         candidates = []
         for on, off in triggers:
-            if on <= int(sr * 1.0) or off <= on:
+            if on <= int(sr * min(1.0, lta_seconds * 0.25)) or off <= on:
                 continue
             peak = float(np.max(cft[on:min(off + 1, len(cft))]))
-            if not math.isfinite(peak) or peak < 3.5:
+            if not math.isfinite(peak) or peak < trigger_on:
                 continue
             refined = aic_refine(data, sr, int(on))
-            when = trace.stats.starttime + (float(refined) / sr)
+            offset_seconds = float(refined) / sr
+            try:
+                when = trace.stats.starttime + offset_seconds  # ObsPy UTCDateTime
+            except TypeError:
+                when = trace.stats.starttime + timedelta(seconds=offset_seconds)
             if min_recent <= when <= end_time:
                 candidates.append((peak, when))
         if not candidates:
@@ -452,12 +473,14 @@ def detect_recent_candidate(trace, phase: str, recent_seconds: float = 35.0):
         return {
             "phase": phase,
             "time": iso_utc(when),
-            "score": round(min(max((peak - 2.5) / 10.0, 0.05), 0.99), 2),
+            "score": round(min(max((peak - trigger_on) / max(1.0, trigger_on * 2.0), 0.05), 0.99), 2),
             "source": "auto",
             "confirmed": False,
             "method": "STA/LTA + AIC · ventana móvil",
             "channel": str(trace.stats.channel),
             "candidateRatio": round(float(peak), 2),
+            "triggerOn": trigger_on,
+            "triggerOff": trigger_off,
         }
     except Exception:
         return None
@@ -663,7 +686,7 @@ def _monitor_station_cycle(station: StationSelection, start: str, end: str,
         response = requests.post(
             DATASELECT_URL,
             data="\n".join(selection_lines),
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.9"},
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
             timeout=25,
         )
     except requests.RequestException as exc:
@@ -1053,7 +1076,7 @@ def locate(payload: LocateRequest):
 
 
 # -----------------------------------------------------------------------------
-# v0.5: automatic network discovery + SeedLink streaming + FDSN fallback
+# Adquisición automática de red: SeedLink y respaldo FDSN
 # -----------------------------------------------------------------------------
 
 SEEDLINK_HOST = os.getenv("SEEDLINK_HOST", "eew.csn.uchile.cl").strip()
@@ -1071,6 +1094,89 @@ MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "12"))
 FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
 FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "70"))
 FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "18"))
+
+DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
+    "region": {"minlatitude": -57.0, "maxlatitude": -17.0, "minlongitude": -80.0, "maxlongitude": -66.0},
+    "seedlinkEnabled": SEEDLINK_ENABLED,
+    "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 28),
+    "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 12),
+    "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
+    "fdsnWindowSeconds": FDSN_WINDOW_SECONDS,
+    "fdsnDelaySeconds": FDSN_DATA_DELAY_SECONDS,
+    "filterLowHz": 0.5,
+    "filterHighHz": 10.0,
+    "staSeconds": 0.5,
+    "ltaSeconds": 8.0,
+    "triggerOn": 3.5,
+    "triggerOff": 1.4,
+    "minimumCandidateRatio": 4.0,
+    "associationWindowSeconds": 180,
+    "maximumRmsSeconds": 2.5,
+    "maximumAzimuthalGapDegrees": 270.0,
+    "magnitudeSwitchThreshold": 4.5,
+    "excludedStations": [],
+}
+
+
+def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate user-editable monitor preferences before they reach the worker."""
+    raw = raw or {}
+    result = json.loads(json.dumps(DEFAULT_MONITOR_SETTINGS))
+    region = raw.get("region") if isinstance(raw.get("region"), dict) else {}
+    for key in ("minlatitude", "maxlatitude", "minlongitude", "maxlongitude"):
+        if key in region:
+            try:
+                result["region"][key] = float(region[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"Límite geográfico no válido: {key}")
+    r = result["region"]
+    if not (-90 <= r["minlatitude"] < r["maxlatitude"] <= 90 and -180 <= r["minlongitude"] < r["maxlongitude"] <= 180):
+        raise ValueError("Los límites geográficos no forman una región válida.")
+
+    integer_ranges = {
+        "maxSeedLinkStations": (4, 28), "maxFdsnStations": (4, 12),
+        "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 180),
+        "fdsnDelaySeconds": (5, 45), "associationWindowSeconds": (90, 210),
+    }
+    float_ranges = {
+        "filterLowHz": (0.05, 5.0), "filterHighHz": (1.0, 20.0),
+        "staSeconds": (0.2, 2.0), "ltaSeconds": (4.0, 30.0),
+        "triggerOn": (2.0, 10.0), "triggerOff": (1.0, 4.0),
+        "minimumCandidateRatio": (2.5, 10.0), "maximumRmsSeconds": (0.8, 4.0),
+        "maximumAzimuthalGapDegrees": (120.0, 300.0), "magnitudeSwitchThreshold": (3.5, 6.5),
+    }
+    for key, (low, high) in integer_ranges.items():
+        if key in raw:
+            try:
+                value = int(raw[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"El parámetro {key} debe ser entero.")
+            if not low <= value <= high:
+                raise ValueError(f"{key} debe estar entre {low} y {high}.")
+            result[key] = value
+    for key, (low, high) in float_ranges.items():
+        if key in raw:
+            try:
+                value = float(raw[key])
+            except (TypeError, ValueError):
+                raise ValueError(f"El parámetro {key} debe ser numérico.")
+            if not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f"{key} debe estar entre {low} y {high}.")
+            result[key] = value
+    if result["filterHighHz"] <= result["filterLowHz"]:
+        raise ValueError("La frecuencia superior debe ser mayor que la inferior.")
+    if result["ltaSeconds"] <= result["staSeconds"]:
+        raise ValueError("La ventana LTA debe ser mayor que STA.")
+    if result["triggerOff"] >= result["triggerOn"]:
+        raise ValueError("El umbral de apagado debe ser menor que el umbral de disparo.")
+    if result["fdsnWindowSeconds"] <= result["fdsnDelaySeconds"]:
+        raise ValueError("La ventana FDSN debe ser mayor que el retardo de datos.")
+    result["seedlinkEnabled"] = bool(raw.get("seedlinkEnabled", result["seedlinkEnabled"]))
+    excluded = raw.get("excludedStations", result["excludedStations"])
+    if not isinstance(excluded, list):
+        raise ValueError("La lista de estaciones excluidas no es válida.")
+    result["excludedStations"] = sorted({str(item).strip().upper() for item in excluded if str(item).strip() and len(str(item)) <= 20})[:500]
+    return result
 
 
 class _SeedLinkMonitorHTMLParser(HTMLParser):
@@ -1154,14 +1260,40 @@ class _SeedLinkMonitorHTMLParser(HTMLParser):
 
 
 def _even_station_sample(stations: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """Keep stations spread along Chile rather than taking a dense local cluster."""
+    """Select a geographically distributed subset, preferring recently active stations."""
+    if limit <= 0 or not stations:
+        return []
     if len(stations) <= limit:
-        return stations
-    ordered = sorted(stations, key=lambda x: (float(x["latitude"]), float(x["longitude"])))
-    if limit <= 1:
-        return ordered[:limit]
-    indices = np.linspace(0, len(ordered) - 1, limit, dtype=int)
-    return [ordered[int(i)] for i in indices]
+        return list(stations)
+    rows = list(stations)
+    # Project lon to an approximate local distance scale for Chile; this is used
+    # only for sampling network geometry, not for scientific event calculations.
+    def xy(row):
+        lat = float(row["latitude"])
+        lon = float(row["longitude"])
+        return (lat * 111.32, lon * 111.32 * math.cos(math.radians(lat)))
+
+    coords = {id(row): xy(row) for row in rows}
+    active = [r for r in rows if r.get("status") == "activo" and r.get("latencySeconds") is not None]
+    pool = active or rows
+    # Start with the lowest-latency active station where possible; otherwise a
+    # station nearest the geographic centre provides a stable seed.
+    if active:
+        first = min(active, key=lambda r: float(r.get("latencySeconds") or 9999))
+    else:
+        mean_x = sum(coords[id(r)][0] for r in rows) / len(rows)
+        mean_y = sum(coords[id(r)][1] for r in rows) / len(rows)
+        first = min(rows, key=lambda r: (coords[id(r)][0]-mean_x)**2 + (coords[id(r)][1]-mean_y)**2)
+    selected = [first]
+    remaining = [r for r in rows if r is not first]
+    while remaining and len(selected) < limit:
+        chosen = max(remaining, key=lambda row: min(
+            (coords[id(row)][0] - coords[id(sel)][0])**2 + (coords[id(row)][1] - coords[id(sel)][1])**2
+            for sel in selected
+        ) * (1.035 if row.get("status") == "activo" else 1.0))
+        selected.append(chosen)
+        remaining.remove(chosen)
+    return selected
 
 
 _DISCOVERY_CACHE_LOCK = threading.Lock()
@@ -1263,16 +1395,17 @@ def _stationxml_to_inventory(content: bytes) -> dict[tuple[str, str], dict[str, 
     return _parse_station_text_inventory("\n".join(rows))
 
 
-def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
+def _fetch_fdsn_station_text(region: dict[str, float] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
+    region = region or AUTO_REGION
     params = {
         "format": "text", "level": "channel", "network": "*",
         "channel": "HH?,BH?,HN?",
-        "minlatitude": AUTO_REGION["minlatitude"], "maxlatitude": AUTO_REGION["maxlatitude"],
-        "minlongitude": AUTO_REGION["minlongitude"], "maxlongitude": AUTO_REGION["maxlongitude"],
+        "minlatitude": region["minlatitude"], "maxlatitude": region["maxlatitude"],
+        "minlongitude": region["minlongitude"], "maxlongitude": region["maxlongitude"],
         "includerestricted": "false",
     }
     response = requests.get(STATION_URL, params=params, timeout=(4, 24),
-                            headers={"User-Agent": "SismoAnalisisChile/0.9"})
+                            headers={"User-Agent": "SismoAnalisisChile/monitor"})
     if response.status_code >= 400:
         raise RuntimeError(f"FDSN Station HTTP {response.status_code}: {response.text[:160]}")
     text = response.text or ""
@@ -1285,7 +1418,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
             xml_params = dict(params)
             xml_params["format"] = "xml"
             response = requests.get(STATION_URL, params=xml_params, timeout=(4, 24),
-                                    headers={"User-Agent": "SismoAnalisisChile/0.9"})
+                                    headers={"User-Agent": "SismoAnalisisChile/monitor"})
             response.raise_for_status()
             inventory = _stationxml_to_inventory(response.content)
     if not inventory:
@@ -1296,7 +1429,7 @@ def _fetch_fdsn_station_text() -> dict[tuple[str, str], dict[str, Any]]:
 def _fetch_seedlink_status_rows() -> tuple[list[tuple[str, str, str]], bool]:
     try:
         page = requests.get(MONITOR_INDEX_URL, timeout=(3, 7),
-                            headers={"User-Agent": "SismoAnalisisChile/0.9"})
+                            headers={"User-Agent": "SismoAnalisisChile/monitor"})
         if page.status_code != 200 or not page.text:
             return [], False
         parser = _SeedLinkMonitorHTMLParser()
@@ -1306,79 +1439,98 @@ def _fetch_seedlink_status_rows() -> tuple[list[tuple[str, str, str]], bool]:
         return [], False
 
 
-def discover_live_stations(progress=None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Cached, compact and parallel discovery so the monitor becomes useful faster."""
+def discover_live_stations(progress=None, region: dict[str, float] | None = None,
+                           station_limit: int | None = None,
+                           excluded_stations: list[str] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Discover available CSN channels, merge recent SeedLink monitor status and cache by region."""
+    region = region or AUTO_REGION
+    station_limit = max(4, min(28, int(station_limit or MAX_SEEDLINK_STATIONS)))
+    excluded = {str(x).upper() for x in (excluded_stations or [])}
+    cache_key = ":".join(f"{region[k]:.2f}" for k in ("minlatitude", "maxlatitude", "minlongitude", "maxlongitude"))
     now = time.time()
+    cached_rows = None
+    cached_meta = None
     with _DISCOVERY_CACHE_LOCK:
-        cached = _DISCOVERY_CACHE.get("stations")
-        if cached is not None and now < float(_DISCOVERY_CACHE.get("expires", 0)):
-            if progress:
-                progress("Inventario de estaciones recuperado desde caché; verificando latencias recientes…")
-            cached_meta = json.loads(json.dumps(_DISCOVERY_CACHE["meta"]))
+        cached = _DISCOVERY_CACHE.get(cache_key)
+        if cached and now < float(cached.get("expires", 0)):
+            cached_rows = json.loads(json.dumps(cached["stations"]))
+            cached_meta = json.loads(json.dumps(cached["meta"]))
             cached_meta["discoveryCached"] = True
-            return json.loads(json.dumps(cached)), cached_meta
-
-    if progress:
-        progress("Consultando en paralelo el inventario compacto y el estado de transmisión del CSN…")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        station_future = pool.submit(_fetch_fdsn_station_text)
-        status_future = pool.submit(_fetch_seedlink_status_rows)
-        try:
-            inventory = station_future.result(timeout=28)
-        except Exception as exc:
-            raise RuntimeError(f"No se pudo obtener el inventario compacto FDSN: {str(exc)[:190]}") from exc
-        try:
-            live_rows, status_page_ok = status_future.result(timeout=9)
-        except Exception:
-            live_rows, status_page_ok = [], False
-
-    active: dict[tuple[str, str], float] = {}
-    for net_code, sta_code, latency_raw in live_rows:
-        try:
-            latency = float(latency_raw)
-        except (ValueError, TypeError):
-            continue
-        if 0 <= latency <= 180:
-            active[(net_code, sta_code)] = latency
-
-    if active:
+    if cached_rows is None:
+        if progress:
+            progress("Consultando inventario compacto y latencias recientes del CSN…")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            station_future = pool.submit(_fetch_fdsn_station_text, region)
+            status_future = pool.submit(_fetch_seedlink_status_rows)
+            try:
+                inventory = station_future.result(timeout=28)
+            except Exception as exc:
+                raise RuntimeError(f"No se pudo obtener el inventario FDSN: {str(exc)[:190]}") from exc
+            try:
+                live_rows, status_page_ok = status_future.result(timeout=9)
+            except Exception:
+                live_rows, status_page_ok = [], False
+        active: dict[tuple[str, str], float] = {}
+        for net_code, sta_code, latency_raw in live_rows:
+            try:
+                latency = float(latency_raw)
+            except (ValueError, TypeError):
+                continue
+            if 0 <= latency <= 180:
+                active[(net_code, sta_code)] = latency
+        # Do not discard stations absent from the HTML status page: the page is
+        # a telemetry hint, not the authoritative station inventory. Retaining
+        # every channel-compatible station lets the geographic sampler fill
+        # network gaps and makes station management truthful (active, unknown,
+        # and currently silent are distinct states).
         matched = set(inventory).intersection(active)
-        chosen = [inventory[key] for key in matched] if len(matched) >= 4 else list(inventory.values())
-        status_page_ok = len(matched) >= 4
-    else:
         chosen = list(inventory.values())
-        status_page_ok = False
-
-    chosen.sort(key=lambda row: (float(row["latitude"]), float(row["longitude"])))
-    stream_stations = _even_station_sample(chosen, MAX_SEEDLINK_STATIONS)
-    for row in stream_stations:
-        latency = active.get((row["network"], row["station"]))
-        row["latencySeconds"] = latency
-        row["status"] = "activo" if latency is not None else "sin verificar"
-
-    meta = {
-        "inventoryStations": len(inventory),
-        "activeStationsInMonitor": len(active),
+        status_page_ok = len(matched) >= 4
+        for row in chosen:
+            latency = active.get((row["network"], row["station"]))
+            row["latencySeconds"] = latency
+            row["status"] = "activo" if latency is not None else "sin verificar"
+        chosen.sort(key=lambda row: (float(row["latitude"]), float(row["longitude"])))
+        cached_rows = chosen
+        cached_meta = {
+            "inventoryStations": len(inventory),
+            "activeStationsInMonitor": len(active),
+            "seedlinkMonitorVerified": status_page_ok,
+            "discoveryCached": False,
+            "region": region,
+        }
+        with _DISCOVERY_CACHE_LOCK:
+            _DISCOVERY_CACHE[cache_key] = {
+                "stations": json.loads(json.dumps(cached_rows)),
+                "meta": json.loads(json.dumps(cached_meta)),
+                "expires": time.time() + DISCOVERY_CACHE_SECONDS,
+            }
+    filtered = [row for row in cached_rows if f"{row['network']}.{row['station']}".upper() not in excluded]
+    stream_stations = _even_station_sample(filtered, station_limit)
+    meta = dict(cached_meta or {})
+    meta.update({
         "stationsSelected": len(stream_stations),
-        "seedlinkMonitorVerified": status_page_ok,
-        "discoveryCached": False,
-        "region": AUTO_REGION,
-    }
-    with _DISCOVERY_CACHE_LOCK:
-        _DISCOVERY_CACHE["stations"] = json.loads(json.dumps(stream_stations))
-        _DISCOVERY_CACHE["meta"] = json.loads(json.dumps(meta))
-        _DISCOVERY_CACHE["expires"] = time.time() + DISCOVERY_CACHE_SECONDS
+        "stationsExcluded": len(cached_rows) - len(filtered),
+        "region": region,
+    })
+    if progress:
+        progress(f"Red preparada: {len(stream_stations)} estaciones seleccionadas de {len(filtered)} disponibles.")
     return stream_stations, meta
 
 
 class _AutoNetworkAssociator:
     """Conservative multi-station association with asynchronous location and magnitude workers."""
-    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12, magnitude_callback=None):
+    def __init__(self, emit, min_stations: int = 4, max_stations: int = 12, magnitude_callback=None,
+                 association_window_seconds: int = 180, maximum_rms_seconds: float = 2.5,
+                 maximum_gap_degrees: float = 270.0):
         from collections import deque
         self.emit = emit
         self.magnitude_callback = magnitude_callback
         self.min_stations = max(3, min(20, int(min_stations)))
         self.max_stations = max(self.min_stations, min(28, int(max_stations)))
+        self.association_window_seconds = max(90, min(210, int(association_window_seconds)))
+        self.maximum_rms_seconds = max(0.8, min(4.0, float(maximum_rms_seconds)))
+        self.maximum_gap_degrees = max(120.0, min(300.0, float(maximum_gap_degrees)))
         self.picks = deque(maxlen=500)
         self.attempted: set[str] = set()
         self.events: list[dict[str, Any]] = []
@@ -1408,7 +1560,7 @@ class _AutoNetworkAssociator:
                 anchor_time = parse_utc(anchor["time"]).timestamp()
                 cluster_rows = [
                     p for p in p_rows
-                    if anchor_time - 8 <= parse_utc(p["time"]).timestamp() <= anchor_time + 180
+                    if anchor_time - 8 <= parse_utc(p["time"]).timestamp() <= anchor_time + self.association_window_seconds
                 ]
                 count = len({(p["network"], p["station"]) for p in cluster_rows})
                 if count > best_count:
@@ -1440,7 +1592,7 @@ class _AutoNetworkAssociator:
 
         for anchor in p_rows[:8]:
             anchor_t = parse_utc(anchor["time"]).timestamp()
-            cluster = [p for p in recent if anchor_t - 8 <= parse_utc(p["time"]).timestamp() <= anchor_t + 180]
+            cluster = [p for p in recent if anchor_t - 8 <= parse_utc(p["time"]).timestamp() <= anchor_t + self.association_window_seconds]
             by_station: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
             for p in sorted(cluster, key=lambda item: (item["phase"], item["time"])):
                 key = (p["network"], p["station"])
@@ -1522,8 +1674,8 @@ class _AutoNetworkAssociator:
                 solution.get("converged")
                 and condition is not None and condition < 1e6
                 and not solution.get("depthAtSearchBoundary")
-                and solution.get("rmsSeconds", 999) <= 2.5
-                and solution.get("azimuthalGapDeg", 360) <= 270
+                and solution.get("rmsSeconds", 999) <= self.maximum_rms_seconds
+                and solution.get("azimuthalGapDeg", 360) <= self.maximum_gap_degrees
                 and self.min_stations <= solution.get("usedStations", 0) <= self.max_stations
             )
             if not accepted:
@@ -1568,7 +1720,7 @@ class _AutoNetworkAssociator:
                     "solution": solution,
                     "picks": selected,
                     "magnitude": {
-                        "status": "processing", "threshold": 4.5,
+                        "status": "processing", "threshold": self.settings["magnitudeSwitchThreshold"],
                         "branch": "por determinar", "ML": None, "Mw": None, "Mww": None,
                         "preferred": None,
                         "message": "Calculando amplitudes Wood–Anderson y evaluando el método espectral.",
@@ -1606,10 +1758,14 @@ class _AutoNetworkAssociator:
 
 class _AutomaticMonitorWorker:
     """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
-    def __init__(self, out_queue: queue.Queue, min_stations: int = 4, max_stations: int = 12):
+    def __init__(self, out_queue: queue.Queue, min_stations: int = 4, max_stations: int = 12,
+                 settings: dict[str, Any] | None = None):
         self.out_queue = out_queue
         self.min_stations = max(3, min(20, int(min_stations)))
         self.max_stations = max(self.min_stations, min(28, int(max_stations)))
+        self.settings = normalize_monitor_settings(settings)
+        self.excluded_stations = set(self.settings["excludedStations"])
+        self.region = dict(self.settings["region"])
         self.stop_event = threading.Event()
         self.client = None
         self.thread: threading.Thread | None = None
@@ -1625,9 +1781,13 @@ class _AutomaticMonitorWorker:
         self.last_pick_eval: dict[tuple[str, str, str, str], float] = {}
         self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
         self.pick_signatures: set[str] = set()
+        self._warned_processing_keys: set[tuple[str, str, str, str]] = set()
         self.associator = _AutoNetworkAssociator(
             self.emit, self.min_stations, self.max_stations,
             magnitude_callback=self._start_event_magnitude,
+            association_window_seconds=self.settings["associationWindowSeconds"],
+            maximum_rms_seconds=self.settings["maximumRmsSeconds"],
+            maximum_gap_degrees=self.settings["maximumAzimuthalGapDegrees"],
         )
         self.mode = ""
 
@@ -1675,8 +1835,11 @@ class _AutomaticMonitorWorker:
     def run(self):
         self.emit({"type": "status", "status": "discovering", "message": "Iniciando monitor. El mapa ya está disponible; consultando inventario compacto del CSN…"})
         try:
+            discovery_limit = self.settings["maxSeedLinkStations"] if self.settings["seedlinkEnabled"] else self.settings["maxFdsnStations"]
             self.stations, meta = discover_live_stations(
-                progress=lambda message: self.emit({"type": "status", "status": "discovering", "message": message})
+                progress=lambda message: self.emit({"type": "status", "status": "discovering", "message": message}),
+                region=self.region, station_limit=discovery_limit,
+                excluded_stations=list(self.excluded_stations),
             )
         except Exception as exc:
             if not self.stop_event.is_set():
@@ -1697,7 +1860,7 @@ class _AutomaticMonitorWorker:
         self.station_map = {(s["network"], s["station"]): s for s in self.stations}
         self.emit({"type": "stations", "stations": station_payload, "meta": meta})
 
-        if SEEDLINK_ENABLED:
+        if self.settings["seedlinkEnabled"]:
             try:
                 self._run_seedlink()
                 return
@@ -1875,7 +2038,7 @@ class _AutomaticMonitorWorker:
                     stored["magnitude"] = updated
                     break
         self.emit({"type": "magnitude", "eventId": event_id, "magnitude": updated})
-        if result.get("value") is None and attempt < 5 and float((updated.get("ML") or {}).get("value") or 0) >= 4.5:
+        if result.get("value") is None and attempt < 5 and float((updated.get("ML") or {}).get("value") or 0) >= self.settings["magnitudeSwitchThreshold"]:
             self._schedule_mww_retry(event, updated, attempt + 1)
 
     def _calculate_event_magnitude(self, event: dict[str, Any]):
@@ -2033,11 +2196,11 @@ class _AutomaticMonitorWorker:
                 str(solution.get("originTime", "")), event_lat, event_lon
             )
             magnitude: dict[str, Any] = {
-                "status": "complete", "threshold": 4.5,
+                "status": "complete", "threshold": self.settings["magnitudeSwitchThreshold"],
                 "ML": ml, "Mw": None, "Mww": mww, "preferred": None,
                 "stationDetails": station_results,
                 "branch": "unresolved",
-                "thresholdMeaning": "4.5 es el umbral operativo solicitado para cambiar de rama; no es un umbral establecido por el artículo del CSN.",
+                "thresholdMeaning": f"{self.settings['magnitudeSwitchThreshold']:.1f} es el umbral operativo configurable; no es un umbral establecido por el artículo del CSN.",
             }
             if mww.get("value") is not None:
                 self._cancel_mww_retry(event_id)
@@ -2050,11 +2213,11 @@ class _AutomaticMonitorWorker:
                     "status": "insufficient_data", "message": ml.get("message"),
                     "preferred": None,
                 })
-            elif select_magnitude_branch(float(ml["value"]), 4.5) == "ML":
+            elif select_magnitude_branch(float(ml["value"]), self.settings["magnitudeSwitchThreshold"]) == "ML":
                 magnitude.update({
                     "branch": "local", "preferred": "ML",
-                    "message": "Se aplica ML para valores preliminares menores que 4,5. El resultado es experimental y la atenuación aún no está calibrada regionalmente para Chile.",
-                    "thresholdCaution": 4.3 <= float(ml["value"]) <= 4.7,
+                    "message": f"Se aplica ML para valores preliminares menores que {self.settings['magnitudeSwitchThreshold']:.1f}. El resultado es experimental y la atenuación aún no está calibrada regionalmente para Chile.",
+                    "thresholdCaution": abs(float(ml["value"]) - self.settings["magnitudeSwitchThreshold"]) <= 0.2,
                 })
             else:
                 # Brune Mw is a distinct spectral estimate; it is never labelled Mww.
@@ -2088,7 +2251,7 @@ class _AutomaticMonitorWorker:
                     magnitude.update({
                         "branch": "moment", "preferred": "Mw", "status": "partial",
                         "message": "No se encontró aún una solución Mww coincidente en el catálogo CSN. Se muestra Mw espectral Brune como estimación experimental de respaldo, no como Mww.",
-                        "thresholdCaution": 4.5 <= preliminary_ml <= 4.7,
+                        "thresholdCaution": 0 <= preliminary_ml - self.settings["magnitudeSwitchThreshold"] <= 0.2,
                     })
                 elif mw.get("value") is not None and preliminary_ml >= 6.5:
                     magnitude.update({
@@ -2101,7 +2264,7 @@ class _AutomaticMonitorWorker:
                         "status": "partial",
                         "message": "ML preliminar alcanzó 4,5, pero no se encontró una Mww coincidente ni se obtuvieron tres espectros S válidos para Mw Brune. No se fuerza una magnitud preferida.",
                     })
-                if preliminary_ml >= 4.5 and mww.get("status") in {"not_found", "source_unavailable", "detail_unavailable"}:
+                if preliminary_ml >= self.settings["magnitudeSwitchThreshold"] and mww.get("status") in {"not_found", "source_unavailable", "detail_unavailable"}:
                     self._schedule_mww_retry(event, magnitude, attempt=1)
             with self.associator._lock:
                 for stored in self.associator.events:
@@ -2167,12 +2330,17 @@ class _AutomaticMonitorWorker:
                     })
                     analysis_trace.detrend("demean")
                     analysis_trace.detrend("linear")
-                    high = min(10.0, sr * 0.42)
-                    if high > 0.6:
-                        analysis_trace.filter("bandpass", freqmin=0.5, freqmax=high, corners=3, zerophase=True)
+                    high = min(float(self.settings["filterHighHz"]), sr * 0.42)
+                    low = min(float(self.settings["filterLowHz"]), high * 0.65)
+                    if high > low:
+                        analysis_trace.filter("bandpass", freqmin=low, freqmax=high, corners=3, zerophase=True)
                     phase = "P" if comp == "Z" else "S"
-                    candidate = detect_recent_candidate(analysis_trace, phase, recent_seconds=95.0)
-                    if candidate and float(candidate.get("candidateRatio", 0)) >= 4.0:
+                    candidate = detect_recent_candidate(
+                        analysis_trace, phase, recent_seconds=95.0,
+                        sta_seconds=self.settings["staSeconds"], lta_seconds=self.settings["ltaSeconds"],
+                        trigger_on=self.settings["triggerOn"], trigger_off=self.settings["triggerOff"],
+                    )
+                    if candidate and float(candidate.get("candidateRatio", 0)) >= self.settings["minimumCandidateRatio"]:
                         when = parse_utc(candidate["time"]).timestamp()
                         sig = f"{net}.{sta}.{phase}.{round(when / 3)}"
                         if sig not in self.pick_signatures:
@@ -2186,33 +2354,69 @@ class _AutomaticMonitorWorker:
                             }
                             self.emit({"type": "pick", "pick": pick})
                             self.associator.add(pick)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # Do not silently swallow a failed detection pass. Throttle
+                    # to one warning per channel so noisy feeds cannot flood the
+                    # WebSocket queue, while preserving a useful diagnosis.
+                    if key not in self._warned_processing_keys:
+                        self._warned_processing_keys.add(key)
+                        self.emit({
+                            "type": "status", "status": "processing_warning",
+                            "message": f"Detector {net}.{sta}.{cha}: {str(exc)[:160]}",
+                        })
 
-        if now - self.last_trace_emit.get(key, 0) >= 10:
+        if now - self.last_trace_emit.get(key, 0) >= 8:
             self.last_trace_emit[key] = now
-            samples = downsample(current_data, max_points=220)
+            samples = downsample(current_data, max_points=260)
             peak = float(np.nanmax(np.abs(current_data))) if len(current_data) else 0.0
+            filtered_samples = []
+            ratio_samples = []
+            ratio_peak = 0.0
+            try:
+                from obspy.signal.trigger import classic_sta_lta
+                plot_trace = Trace(data=current_data.copy(), header={
+                    "network": net, "station": sta, "location": loc, "channel": cha,
+                    "sampling_rate": sr, "starttime": current_start,
+                })
+                plot_trace.detrend("demean")
+                plot_trace.detrend("linear")
+                high = min(float(self.settings["filterHighHz"]), sr * 0.42)
+                low = min(float(self.settings["filterLowHz"]), high * 0.65)
+                if high > low:
+                    plot_trace.filter("bandpass", freqmin=low, freqmax=high, corners=3, zerophase=True)
+                filtered_samples = downsample(plot_trace.data, max_points=220)
+                if sr >= 2 and len(plot_trace.data) > int(sr * self.settings["ltaSeconds"]) + 2:
+                    cft = classic_sta_lta(
+                        np.nan_to_num(np.asarray(plot_trace.data, dtype=np.float64)),
+                        max(1, int(self.settings["staSeconds"] * sr)),
+                        max(2, int(self.settings["ltaSeconds"] * sr)),
+                    )
+                    ratio_samples = downsample(np.clip(cft, 0, 20), max_points=160)
+                    ratio_peak = float(np.nanmax(cft[-max(1, int(sr * 30)):]))
+            except Exception:
+                pass
             self.emit({"type": "trace", "network": net, "station": sta, "channel": cha,
                        "start": iso_utc(current_start), "end": iso_utc(trace.stats.endtime),
-                       "sampleRate": sr, "samples": samples, "peak": peak,
-                       "lat": meta["latitude"], "lon": meta["longitude"]})
+                       "sampleRate": sr, "samples": samples, "filteredSamples": filtered_samples,
+                       "ratioSamples": ratio_samples, "ratioPeak": ratio_peak,
+                       "triggerOn": self.settings["triggerOn"], "triggerOff": self.settings["triggerOff"],
+                       "peak": peak, "lat": meta["latitude"], "lon": meta["longitude"]})
 
     def _run_fdsn_fallback(self):
-        stations = _even_station_sample(self.stations, MAX_FDSN_FALLBACK_STATIONS)
+        stations = _even_station_sample(self.stations, self.settings["maxFdsnStations"])
         if len(stations) < 4:
             self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos cuatro estaciones con canales verticales y horizontales."})
             return
         self.mode = "fdsn_poll"
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
                    "message": (f"Respaldo FDSN automático: {len(stations)} estaciones consultadas en ventanas de "
-                               f"{FDSN_WINDOW_SECONDS} s cada {FDSN_POLL_INTERVAL} s. No es transmisión continua."),
+                               f"{self.settings["fdsnWindowSeconds"]} s cada {self.settings["fdsnPollIntervalSeconds"]} s. No es transmisión continua."),
                    "server": "CSN FDSN DataSelect"})
         from obspy import read, UTCDateTime
         while not self.stop_event.is_set():
             cycle_start = time.monotonic()
-            end_dt = datetime.now(timezone.utc).timestamp() - FDSN_DATA_DELAY_SECONDS
-            start_dt = end_dt - FDSN_WINDOW_SECONDS
+            end_dt = datetime.now(timezone.utc).timestamp() - self.settings["fdsnDelaySeconds"]
+            start_dt = end_dt - self.settings["fdsnWindowSeconds"]
             start_iso = datetime.fromtimestamp(start_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             end_iso = datetime.fromtimestamp(end_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             lines = []
@@ -2244,32 +2448,38 @@ class _AutomaticMonitorWorker:
                 self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
                            "message": str(exc)[:220]})
             elapsed = time.monotonic() - cycle_start
-            self.stop_event.wait(max(3.0, FDSN_POLL_INTERVAL - elapsed))
+            self.stop_event.wait(max(3.0, self.settings["fdsnPollIntervalSeconds"] - elapsed))
 
 
 _monitor_lock = threading.Lock()
 _monitor_worker: _AutomaticMonitorWorker | None = None
 
 
+@app.get("/api/settings/defaults")
+def settings_defaults():
+    return normalize_monitor_settings({})
+
+
 @app.get("/api/monitor/config")
 def monitor_config():
+    settings = normalize_monitor_settings({})
     return {
-        "applicationVersion": "0.9.0",
         "mode": "automatic-network-monitor",
         "discoveryCacheSeconds": DISCOVERY_CACHE_SECONDS,
-        "seedlinkEnabled": SEEDLINK_ENABLED,
+        "seedlinkEnabled": settings["seedlinkEnabled"],
         "seedlinkHost": SEEDLINK_HOST,
         "seedlinkPort": SEEDLINK_PORT,
         "seedlinkPortIsStandardNotCSNConfirmed": True,
-        "region": AUTO_REGION,
-        "maxSeedLinkStations": MAX_SEEDLINK_STATIONS,
+        "region": settings["region"],
+        "maxSeedLinkStations": settings["maxSeedLinkStations"],
+        "maxFdsnStations": settings["maxFdsnStations"],
         "defaultMinimumDetectionStations": 4,
         "defaultMaximumLocationStations": 12,
-        "supportedMinimumStations": [3, 4, 5, 6, 8, 10],
-        "supportedMaximumStations": [6, 8, 10, 12, 16, 20, 24, 28],
-        "maxFdsnFallbackStations": MAX_FDSN_FALLBACK_STATIONS,
-        "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
-        "fdsnWindowSeconds": FDSN_WINDOW_SECONDS,
+        "fdsnPollIntervalSeconds": settings["fdsnPollIntervalSeconds"],
+        "fdsnWindowSeconds": settings["fdsnWindowSeconds"],
+        "detection": {key: settings[key] for key in ("filterLowHz", "filterHighHz", "staSeconds", "ltaSeconds", "triggerOn", "triggerOff", "minimumCandidateRatio")},
+        "association": {key: settings[key] for key in ("associationWindowSeconds", "maximumRmsSeconds", "maximumAzimuthalGapDegrees")},
+        "magnitudeSwitchThreshold": settings["magnitudeSwitchThreshold"],
     }
 
 
@@ -2294,8 +2504,28 @@ async def websocket_monitor(websocket: WebSocket):
         await websocket.close(code=1008)
         _monitor_lock.release()
         return
+    raw_settings: dict[str, Any] = {}
+    try:
+        region_keys = ("minlatitude", "maxlatitude", "minlongitude", "maxlongitude")
+        raw_settings["region"] = {key: websocket.query_params.get(key, str(AUTO_REGION[key])) for key in region_keys}
+        bool_value = websocket.query_params.get("seedlinkEnabled", "true").lower() not in {"0", "false", "no"}
+        raw_settings["seedlinkEnabled"] = bool_value
+        for key in ("maxSeedLinkStations", "maxFdsnStations", "fdsnPollIntervalSeconds", "fdsnWindowSeconds", "fdsnDelaySeconds", "associationWindowSeconds"):
+            if websocket.query_params.get(key) is not None:
+                raw_settings[key] = websocket.query_params.get(key)
+        for key in ("filterLowHz", "filterHighHz", "staSeconds", "ltaSeconds", "triggerOn", "triggerOff", "minimumCandidateRatio", "maximumRmsSeconds", "maximumAzimuthalGapDegrees", "magnitudeSwitchThreshold"):
+            if websocket.query_params.get(key) is not None:
+                raw_settings[key] = websocket.query_params.get(key)
+        excluded_raw = websocket.query_params.get("excludedStations", "")
+        raw_settings["excludedStations"] = [item for item in excluded_raw.split(",") if item]
+        monitor_settings = normalize_monitor_settings(raw_settings)
+    except ValueError as exc:
+        await websocket.send_json({"type": "error", "message": f"Configuración de monitor inválida: {str(exc)}"})
+        await websocket.close(code=1008)
+        _monitor_lock.release()
+        return
     out_queue: queue.Queue = queue.Queue(maxsize=2500)
-    worker = _AutomaticMonitorWorker(out_queue, min_stations=min_stations, max_stations=max_stations)
+    worker = _AutomaticMonitorWorker(out_queue, min_stations=min_stations, max_stations=max_stations, settings=monitor_settings)
     _monitor_worker = worker
     thread = threading.Thread(target=worker.run, name="sismo-live-monitor", daemon=True)
 
@@ -2312,6 +2542,7 @@ async def websocket_monitor(websocket: WebSocket):
         # Send the handshake before starting the worker/sender task so only one
         # coroutine writes to the WebSocket at a time.
         await websocket.send_json({"type": "status", "status": "connected", "minimumStations": min_stations, "maximumStations": max_stations,
+                                   "settings": monitor_settings,
                                    "message": f"Sesión conectada · localización desde {min_stations} hasta {max_stations} estaciones únicas."})
         thread.start()
         sender = asyncio.create_task(send_events())

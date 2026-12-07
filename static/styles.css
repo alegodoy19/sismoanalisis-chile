@@ -4,7 +4,6 @@
 @media(max-width:820px){.workspace{padding:25px 16px}.main-grid{grid-template-columns:1fr}.control-column{grid-template-columns:1fr 1fr;align-items:start}.query-panel{grid-row:span 2}.intro-row{align-items:start}.time-chip{margin-top:4px}.app-footer{align-items:flex-start;flex-direction:column;gap:9px}}
 @media(max-width:590px){.topbar{height:62px;padding:0 15px}.topbar-right{gap:10px}.source-link{font-size:0}.source-link span{font-size:14px}.brand-name{font-size:12px}.brand-kicker{font-size:7px}.workspace{padding:21px 11px}.intro-row{display:block}.intro-row h1{font-size:36px}.intro-copy{font-size:11px}.time-chip{display:inline-flex;margin-top:15px}.pipeline{overflow:auto;padding-bottom:4px}.pipeline-step{font-size:9px}.pipeline-connector{min-width:18px;margin:0 6px}.control-column{grid-template-columns:1fr}.query-panel{grid-row:auto}.panel{padding:15px;border-radius:13px}.wave-legend{gap:10px}.wave-legend .legend-hint{width:100%;margin-left:0}.phase-toolbar{flex-wrap:wrap}.phase-toolbar-note{display:none}.waveform-foot{flex-direction:column}.solution-metrics{grid-template-columns:1fr 1fr}.quality-line{flex-wrap:wrap}.app-footer>div{flex-wrap:wrap}.picks-actions{align-items:flex-start;flex-direction:column}.picks-actions .button{width:100%}}
 
-/* v0.2: explicit phase review and inversion diagnostics */
 .pick-edit-cell{display:grid;gap:4px;min-width:190px}
 .pick-confirm{display:inline-flex;align-items:center;gap:5px;font:600 8px var(--mono);letter-spacing:.02em;color:#72858f;cursor:pointer;width:max-content}
 .pick-confirm input{width:12px;height:12px;min-width:12px;margin:0;accent-color:#087f83}
@@ -29,7 +28,6 @@
 @media(max-width:590px){.model-choice{flex-wrap:wrap}}
 
 
-/* v0.5: low-cost, browser-session seismic monitor */
 .monitor-panel{border-color:#cbdedc;background:#fbfdfd}
 .monitor-badge{font:700 8px var(--mono);letter-spacing:.09em;padding:6px 8px;border-radius:6px}
 .monitor-badge.idle{background:#eef1f2;color:#7b8991}
@@ -68,7 +66,6 @@
 @media(max-width:590px){.monitor-buttons{flex-direction:column}.monitor-config label{max-width:none}.monitor-metrics strong{font-size:15px}}
 
 
-/* v0.5: network-wide live monitor */
 .monitor-live-panel{border-color:#bcd7d5;background:#fbfdfd}
 .monitor-mode-line{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px;font:8px var(--mono);color:#82939d}
 .monitor-mode-badge{display:inline-flex;padding:6px 9px;border-radius:6px;background:#eef2f3;color:#778891;font-weight:700;letter-spacing:.08em}
@@ -94,12 +91,10 @@
 .monitor-station-status{max-height:300px}
 @media(max-width:700px){.monitor-live-traces{grid-template-columns:1fr}.monitor-mode-line{align-items:flex-start;flex-direction:column}}
 
-/* v0.5 layout: national monitor is the primary full-width workspace */
 .monitor-live-panel{margin-bottom:18px}
 @media(min-width:1100px){.monitor-live-traces{grid-template-columns:repeat(3,minmax(0,1fr))}}
 
 
-/* v0.6 — Chile-first seismic operations dashboard */
 :root{--app-bg:#0a1520;--panel-dark:#101f2c;--panel-edge:#233746;--panel-muted:#8fa4b1;--signal-cyan:#42c4ba;--signal-amber:#efb45c;--event-coral:#ea806b}
 body{background:#0b1722;color:#e6edf0}
 .topbar{background:#07121c;border-bottom:1px solid #1e3443}
@@ -217,7 +212,6 @@ body{background:#0b1722;color:#e6edf0}
 @media(max-width:560px){.workspace{padding:16px 10px}.intro-row{display:flex;flex-direction:column;align-items:flex-start;gap:12px}.intro-row h1{font-size:33px}.monitor-commandbar{display:grid;gap:12px}.monitor-command-main{gap:8px}.monitor-command-title{min-width:0}.monitor-commandbar .monitor-mode-line{grid-template-columns:1fr}.monitor-commandbar .monitor-buttons{display:grid;grid-template-columns:1fr auto}.monitor-commandbar .button{min-width:0}.monitor-kpis{gap:7px}.monitor-kpis>div{padding:9px}.monitor-kpis small{font-size:6px}.monitor-kpis strong{font-size:15px}.map-toolbar{align-items:flex-start;flex-direction:column}.map-actions{justify-content:flex-start}.map-stage,.network-map{height:430px;min-height:430px}.map-live-legend{left:7px;right:7px;bottom:7px;gap:6px}.map-live-legend span{font-size:7px}.map-footline{flex-direction:column;gap:4px}.dashboard-rail{grid-template-columns:1fr;grid-template-rows:auto}.event-rail-panel,.network-rail-panel,.traces-rail-panel{grid-column:auto;min-height:200px}.advanced-tools>summary{align-items:flex-start;flex-direction:column}.advanced-tools>summary small{margin:0}.advanced-tools .main-grid{padding:0 8px 8px}}
 
 
-/* v0.7 — professional seismic operations interface */
 :root{
   --ui-bg:#08131d;--ui-surface:#0e1d29;--ui-panel:#112330;--ui-panel-2:#142a37;
   --ui-edge:#263d4b;--ui-edge-soft:rgba(141,177,190,.14);--ui-text:#edf4f6;
@@ -246,7 +240,6 @@ body{background:radial-gradient(ellipse at 18% -12%,rgba(33,95,105,.18),transpar
 @media(max-width:820px){.workspace{padding:17px 12px}.national-dashboard{grid-template-columns:1fr}.map-workspace{min-height:590px}.map-stage,.network-map{height:520px;min-height:520px}.dashboard-rail{min-height:0;grid-template-columns:1fr 1fr;grid-template-rows:auto}.event-rail-panel{grid-column:1/-1;min-height:230px}.network-rail-panel,.traces-rail-panel{min-height:230px}.monitor-commandbar{align-items:flex-start}.monitor-command-main{display:grid;gap:8px}}
 @media(max-width:600px){.topbar{height:58px;padding:0 12px}.brand-name{font-size:12px}.brand-kicker{font-size:6px}.topbar-right{gap:8px}.workspace{padding:15px 9px}.intro-row{display:flex;flex-direction:row;align-items:center;gap:8px}.intro-row h1{font-size:25px}.intro-copy{font-size:8px}.header-meta{display:grid;gap:5px;justify-items:end}.source-state{font-size:5.5px}.time-chip{padding:6px 8px;min-width:92px}.time-chip strong{font-size:11px}.time-chip small{font-size:6px}.monitor-commandbar{padding:10px;display:grid;gap:10px}.monitor-command-main{display:grid;gap:7px}.monitor-command-title{min-width:0;gap:8px}.monitor-command-title small{font-size:7px}.monitor-commandbar .monitor-buttons{display:grid;grid-template-columns:1fr auto}.monitor-commandbar .button{min-width:0}.monitor-kpis{grid-template-columns:repeat(2,1fr);gap:6px}.monitor-kpis>div{padding:8px}.monitor-kpis small{font-size:5.5px}.monitor-kpis strong{font-size:14px}.map-workspace{padding:9px;min-height:525px}.map-toolbar{display:grid;gap:9px}.map-toolbar h2{font-size:13px}.map-toolbar p{font-size:7px}.map-toolbar-right{width:100%;justify-content:space-between;gap:7px}.station-threshold-control{padding:5px 7px}.threshold-inputs{font-size:7px}.map-stage,.network-map{height:455px;min-height:455px}.map-association-overlay{top:8px;left:8px;width:calc(100% - 16px);max-width:235px;padding:8px 9px}.map-live-stamp{top:auto;bottom:53px;right:8px}.map-live-legend{left:7px;right:7px;bottom:7px;gap:6px;padding:7px}.map-live-legend span{font-size:6px}.dashboard-rail{grid-template-columns:1fr;grid-template-rows:auto}.event-rail-panel,.network-rail-panel,.traces-rail-panel{grid-column:auto;min-height:190px}.dashboard-rail .panel{padding:10px}.monitor-live-traces{grid-template-columns:1fr}.advanced-tools>summary{align-items:flex-start;flex-direction:column;gap:5px}.advanced-tools>summary small{margin:0}.map-footline{font-size:6px}}
 
-/* v0.7.1 — accessibility/readability refinements */
 .monitor-command-title strong{font-size:11px}
 .monitor-command-title small{font-size:9px}
 .monitor-mode-line,.monitor-commandbar #monitorServerLabel{font-size:8px}
@@ -295,7 +288,6 @@ body{background:radial-gradient(ellipse at 18% -12%,rgba(33,95,105,.18),transpar
 }
 
 
-/* v0.7 — cartographic refinement: satellite/topographic basemaps and map-first layout */
 @media (min-width: 1200px) {
   .workspace{max-width:1900px;padding:18px 18px 22px}
   .intro-row{margin-bottom:12px}
@@ -340,7 +332,6 @@ body{background:radial-gradient(ellipse at 18% -12%,rgba(33,95,105,.18),transpar
 }
 
 
-/* v0.7 cartography update — satellite/topographic backgrounds and a dominant map */
 @media (min-width: 1200px) {
   .workspace{max-width:1960px;padding:16px 18px 22px}
   .intro-row{margin-bottom:10px}
@@ -386,7 +377,6 @@ body{background:radial-gradient(ellipse at 18% -12%,rgba(33,95,105,.18),transpar
   .map-toolbar{padding:2px 2px 8px}
 }
 
-/* v0.8 — CSN magnitude methods and map-overlay interface inspired by the supplied reference */
 :root{
   --csn-primary:#005c55;--csn-primary-soft:#e2f1ef;--csn-orange:#a73a00;
   --csn-blue:#0284c7;--csn-surface:#f7f9fb;--csn-ink:#191c1e;
@@ -546,3 +536,68 @@ body{background:#edf2f1;color:#192a2d}
 .active-mww-source:hover{text-decoration:underline}
 
 .active-event-dual-magnitude>#activeEventMagState{flex-basis:100%;font:500 8px/1.5 var(--sans);color:#8a9691}
+
+/* Preferencias, administración de estaciones y telemetría */
+.settings-dialog{
+  width:min(1040px,calc(100vw - 28px));max-width:1040px;max-height:min(92vh,980px);
+  padding:0;border:1px solid #cbd9d4;border-radius:18px;background:#f7faf9;color:#1c302d;
+  box-shadow:0 28px 90px rgba(9,28,29,.35);overflow:hidden
+}
+.settings-dialog::backdrop{background:rgba(6,20,24,.58);backdrop-filter:blur(5px)}
+.settings-shell{margin:0;display:flex;flex-direction:column;max-height:min(92vh,980px)}
+.settings-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:22px 24px 16px;background:#fff;border-bottom:1px solid #dce6e2}
+.settings-header h2{margin:5px 0 4px;color:#173b35;font:700 22px var(--sans);letter-spacing:-.04em}
+.settings-header p{margin:0;color:#70827c;font:400 11px/1.5 var(--sans);max-width:650px}
+.settings-header .floating-close{position:static;flex:none;border:1px solid #d9e3df;background:#f5f8f7;color:#536b64}
+.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:16px 20px;overflow:auto;overscroll-behavior:contain}
+.settings-section{min-width:0;padding:15px;background:#fff;border:1px solid #dce6e2;border-radius:12px;box-shadow:0 2px 8px rgba(18,48,43,.025)}
+.settings-section h3{margin:0 0 6px;color:#174c43;font:700 12px var(--sans);letter-spacing:-.01em}
+.settings-section>p{margin:0 0 12px;color:#7a8b85;font:400 10px/1.5 var(--sans)}
+.settings-fields{display:grid;gap:10px}
+.settings-fields.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.settings-section label{display:flex;flex-direction:column;gap:5px;min-width:0;margin:0;color:#657771;font:700 9px var(--sans);letter-spacing:.02em}
+.settings-section input:not([type=checkbox]),.settings-section select{height:34px;width:100%;min-width:0;border:1px solid #d6e1dc;border-radius:7px;background:#f8fbfa;color:#24443d;padding:0 9px;font:500 10px var(--mono);outline:none}
+.settings-section input:focus,.settings-section select:focus{border-color:#65a99d;box-shadow:0 0 0 3px rgba(20,132,117,.1)}
+.settings-section .settings-check{display:flex;align-items:center;flex-direction:row;gap:8px;grid-column:1/-1;padding:8px 9px;border:1px solid #e1eae6;border-radius:7px;background:#f8fbfa;color:#48615a;font:600 9px/1.4 var(--sans)}
+.settings-check input{width:14px;height:14px;flex:none;accent-color:#087f75}
+.settings-note{display:block;margin-top:10px;color:#7b8d86;font:400 9px/1.55 var(--sans)}
+.settings-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;background:#fff;border-top:1px solid #dce6e2}
+.settings-footer>div{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.settings-import-export{justify-content:flex-start}
+.settings-footer .button{white-space:nowrap}
+.station-manager-controls{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:0 0 8px}
+.station-manager-controls input,.station-manager-controls select{width:100%;height:31px;min-width:0;padding:0 8px;border:1px solid #dce6e2;border-radius:7px;background:#f8fbfa;color:#37554d;font:500 9px var(--sans)}
+.station-manager-summary{display:flex;justify-content:space-between;gap:8px;margin:0 0 7px;color:#83918c;font:500 8px var(--mono)}
+.monitor-station-row{gap:5px;padding:0;overflow:hidden}
+.station-row-main{display:flex;align-items:center;justify-content:space-between;gap:8px;flex:1;min-width:0;padding:8px 9px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer}
+.station-row-main>span:first-child{min-width:0}
+.station-row-main strong{display:block;font:700 9px var(--mono)}
+.station-row-main small{display:block;margin-top:3px;font:500 7px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.station-row-toggle{width:27px;height:27px;flex:none;margin-right:5px;border:1px solid #dce6e2;border-radius:6px;background:#fff;color:#667d75;font:700 13px var(--sans);cursor:pointer}
+.station-row-toggle:hover{background:#eaf3ef;border-color:#a7c6ba;color:#176b5e}
+.station-excluded{opacity:.74}
+.station-excluded .station-row-toggle{color:#9b554c;border-color:#ead7d2}
+.station-row-main:focus-visible,.station-row-toggle:focus-visible,.monitor-trace-row:focus-visible{outline:2px solid #16877c;outline-offset:-2px}
+.monitor-trace-row{cursor:pointer;transition:border-color .12s ease,background .12s ease}
+.monitor-trace-row:hover{border-color:#8ab9ad;background:#f2f8f5}
+.station-inspector-card{max-height:calc(100% - 28px);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#b5c9c1 transparent}
+.station-inspector-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:11px}
+.station-inspector-actions .button{flex:1;min-width:110px}
+.station-inspector-last-pick{margin-top:9px;padding:8px 9px;background:#eef5f2;border-radius:7px;color:#547067;font:500 8px/1.5 var(--mono)}
+.ratio-wave polyline{stroke:#087f83}
+.ratio-wave .ratio-threshold{stroke:#d18b43;stroke-dasharray:4 3;stroke-width:1}
+@media(max-width:760px){
+  .settings-dialog{width:calc(100vw - 16px);max-height:94vh;border-radius:13px}
+  .settings-shell{max-height:94vh}
+  .settings-header{padding:16px 15px 12px}
+  .settings-header h2{font-size:18px}
+  .settings-grid{grid-template-columns:1fr;padding:11px;gap:9px}
+  .settings-footer{align-items:stretch;flex-direction:column;padding:11px}
+  .settings-footer>div:last-child{justify-content:flex-end}
+  .station-manager-controls{grid-template-columns:1fr}
+}
+@media(max-width:440px){
+  .settings-fields.two{grid-template-columns:1fr 1fr}
+  .settings-section{padding:12px}
+  .settings-footer .button{font-size:8px;padding:0 8px}
+}
