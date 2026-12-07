@@ -17,3 +17,11 @@ Motor
 Límites
 - Los umbrales no garantizan por sí solos una localización válida ni sustituyen revisión sismológica.
 - No se añade magnitud sísmica calibrada.
+
+
+Ajuste cartográfico solicitado
+- Se reemplaza el fondo oscuro CARTO por dos fondos seleccionables de Esri: Satélite (World Imagery) y Topográfico (World Topographic Map).
+- Se mantiene atribución legal discreta en la esquina inferior del mapa; las imágenes no llevan una marca de agua superpuesta.
+- El mapa gana altura y espacio horizontal: ocupa aproximadamente 80% del ancho operativo en escritorio y una proporción dominante en móvil.
+- Se amplía el zoom máximo a nivel 18 y se reubican los controles de zoom para evitar el panel de asociación.
+- Se mantiene la identificación de versión v0.7 y no se alteran los límites ni las reglas de asociación de estaciones.

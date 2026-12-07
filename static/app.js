@@ -504,17 +504,44 @@ function initMap() {
   state.map = L.map("networkMap", {
     scrollWheelZoom: true,
     preferCanvas: true,
-    zoomControl: true,
+    zoomControl: false,
     minZoom: 3,
-    maxZoom: 11,
+    maxZoom: 18,
     maxBounds: [[-58.5, -83.5], [-15.0, -63.5]],
     maxBoundsViscosity: 0.78,
   }).setView([-36.2, -71.1], 4.35);
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
-    subdomains: "abcd",
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>',
-  }).addTo(state.map);
+  // Esri basemaps are served as clean raster tiles (no full-map watermark).
+  // The small, persistent Leaflet attribution is retained as required by Esri.
+  const esriLink = '<a href="https://www.esri.com/" target="_blank" rel="noopener">Esri</a>';
+  const satellite = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxZoom: 19,
+      maxNativeZoom: 19,
+      keepBuffer: 2,
+      updateWhenIdle: true,
+      attribution: `Imagery &copy; ${esriLink} · Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community`,
+    }
+  );
+  const topographic = L.tileLayer(
+    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
+    {
+      maxZoom: 19,
+      maxNativeZoom: 19,
+      keepBuffer: 2,
+      updateWhenIdle: true,
+      attribution: `&copy; ${esriLink} · Sources: Esri, TomTom, Garmin, FAO, NOAA, USGS, OpenStreetMap contributors, and the GIS User Community`,
+    }
+  );
+  // Satellite is the default; the user can switch to the topographic reference map.
+  satellite.addTo(state.map);
+  L.control.layers(
+    { "Satélite": satellite, "Topográfico": topographic },
+    null,
+    { collapsed: false, position: "topright", sortLayers: false }
+  ).addTo(state.map);
+  // Keep zoom controls clear of the association overlay at the upper-left.
+  L.control.zoom({ position: "bottomright" }).addTo(state.map);
   state.stationLayer = L.layerGroup().addTo(state.map);
   state.solutionLayer = L.layerGroup().addTo(state.map);
   state.detectionLayer = L.layerGroup().addTo(state.map);

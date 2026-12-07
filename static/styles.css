@@ -293,3 +293,95 @@ body{background:radial-gradient(ellipse at 18% -12%,rgba(33,95,105,.18),transpar
   .source-link{white-space:nowrap;font-size:0}
   .source-link span{font-size:12px}
 }
+
+
+/* v0.7 — cartographic refinement: satellite/topographic basemaps and map-first layout */
+@media (min-width: 1200px) {
+  .workspace{max-width:1900px;padding:18px 18px 22px}
+  .intro-row{margin-bottom:12px}
+  .monitor-commandbar{margin-bottom:8px;padding:9px 13px;min-height:60px}
+  .monitor-kpis{margin-bottom:9px;gap:8px}
+  .national-dashboard{grid-template-columns:minmax(0,1fr) minmax(270px,310px)!important;gap:12px;min-height:0}
+  .map-workspace{padding:11px;min-height:0}
+  .map-toolbar{padding:1px 2px 9px}
+  .map-stage{height:clamp(680px,calc(100vh - 270px),980px);min-height:680px;flex:0 0 auto}
+  .network-map{height:100%;min-height:0}
+  .dashboard-rail{height:clamp(680px,calc(100vh - 270px),980px);min-height:680px;grid-template-rows:1.05fr .9fr .9fr;gap:9px}
+}
+@media (min-width: 1600px) {
+  .national-dashboard{grid-template-columns:minmax(0,1fr) 320px!important}
+}
+/* Compact, legible basemap chooser and legally required provider credit. */
+.network-map .leaflet-control-layers{background:rgba(8,20,29,.94);border:1px solid rgba(151,185,195,.34);border-radius:9px;color:#e6f0f2;box-shadow:0 8px 22px rgba(0,0,0,.3);padding:7px 10px;backdrop-filter:blur(10px)}
+.network-map .leaflet-control-layers-expanded{padding:8px 11px}
+.network-map .leaflet-control-layers label{color:#e3eef0;font:600 10px var(--sans);margin:4px 0}
+.network-map .leaflet-control-layers input{accent-color:#56c6bc;margin-right:6px}
+.network-map .leaflet-control-attribution{background:rgba(5,13,19,.78);color:#d2dfe3;font:500 9px/1.5 var(--sans);padding:2px 6px;border-radius:4px 0 0 0;max-width:min(78%,760px)}
+.network-map .leaflet-control-attribution a{color:#a9ddd7;text-decoration:none}
+.network-map .leaflet-control-attribution a:hover{text-decoration:underline}
+.map-live-stamp{top:95px;right:12px}
+@media (max-width:1199px) and (min-width:821px){
+  .national-dashboard{grid-template-columns:minmax(0,1fr) 290px}
+  .map-stage,.network-map{height:clamp(620px,calc(100vh - 300px),820px);min-height:620px}
+  .dashboard-rail{min-height:620px}
+}
+@media (max-width:820px){
+  .map-stage,.network-map{height:clamp(540px,68vh,720px);min-height:540px}
+  .map-live-stamp{top:95px;right:8px}
+  .network-map .leaflet-control-layers{max-width:145px}
+  .network-map .leaflet-control-layers label{font-size:9px}
+  .network-map .leaflet-control-attribution{font-size:7px;max-width:82%}
+}
+@media (max-width:560px){
+  .map-stage,.network-map{height:clamp(500px,70vh,650px);min-height:500px}
+  .map-live-stamp{top:94px;right:7px;padding:6px 7px}
+  .map-workspace{padding:8px}
+  .map-toolbar{padding:2px 2px 8px}
+}
+
+
+/* v0.7 cartography update — satellite/topographic backgrounds and a dominant map */
+@media (min-width: 1200px) {
+  .workspace{max-width:1960px;padding:16px 18px 22px}
+  .intro-row{margin-bottom:10px}
+  .monitor-commandbar{margin-bottom:8px;padding:9px 13px;min-height:58px}
+  .monitor-kpis{margin-bottom:8px;gap:8px}
+  .national-dashboard{grid-template-columns:minmax(0,1fr) minmax(270px,300px)!important;gap:12px;min-height:0}
+  .map-workspace{padding:10px;min-height:0}
+  .map-toolbar{padding:1px 2px 8px}
+  .map-stage{height:clamp(700px,calc(100vh - 245px),1020px);min-height:700px;flex:0 0 auto}
+  .network-map{height:100%;min-height:0}
+  .dashboard-rail{height:clamp(700px,calc(100vh - 245px),1020px);min-height:700px;grid-template-rows:1.1fr .9fr .9fr;gap:9px}
+}
+@media (min-width: 1600px) {
+  .national-dashboard{grid-template-columns:minmax(0,1fr) 310px!important}
+}
+@media (max-width: 1199px) and (min-width: 821px) {
+  .national-dashboard{grid-template-columns:minmax(0,1fr) 285px}
+  .map-stage,.network-map{height:clamp(640px,calc(100vh - 280px),900px);min-height:640px}
+  .dashboard-rail{min-height:640px}
+}
+/* Clean basemap switcher and compact, legible legal attribution. */
+.network-map .leaflet-control-layers{background:rgba(8,20,29,.94);border:1px solid rgba(151,185,195,.38);border-radius:9px;color:#edf4f6;box-shadow:0 8px 22px rgba(0,0,0,.30);padding:7px 10px;backdrop-filter:blur(10px)}
+.network-map .leaflet-control-layers-expanded{padding:8px 11px}
+.network-map .leaflet-control-layers label{color:#e8f1f3;font:600 10px var(--sans);margin:5px 0}
+.network-map .leaflet-control-layers input{accent-color:#56c6bc;margin-right:6px}
+.network-map .leaflet-control-attribution{background:rgba(5,13,19,.78);color:#e1e9ec;font:500 9px/1.5 var(--sans);padding:2px 6px;border-radius:4px 0 0 0;max-width:min(82%,800px)}
+.network-map .leaflet-control-attribution a{color:#b5e5df;text-decoration:none}
+.network-map .leaflet-control-attribution a:hover{text-decoration:underline}
+.network-map .leaflet-control-zoom{border:1px solid rgba(151,185,195,.34)!important;border-radius:8px;overflow:hidden;box-shadow:0 6px 18px rgba(0,0,0,.26)}
+.network-map .leaflet-control-zoom a{background:rgba(8,20,29,.94)!important;color:#edf4f6!important;border-color:rgba(151,185,195,.2)!important}
+.map-live-stamp{top:94px;right:12px}
+@media (max-width: 820px) {
+  .map-stage,.network-map{height:clamp(540px,70vh,760px);min-height:540px}
+  .map-live-stamp{top:94px;right:8px}
+  .network-map .leaflet-control-layers{max-width:155px}
+  .network-map .leaflet-control-layers label{font-size:9px}
+  .network-map .leaflet-control-attribution{font-size:7px;max-width:86%}
+}
+@media (max-width: 560px) {
+  .map-stage,.network-map{height:clamp(500px,72vh,680px);min-height:500px}
+  .map-live-stamp{top:94px;right:7px;padding:6px 7px}
+  .map-workspace{padding:8px}
+  .map-toolbar{padding:2px 2px 8px}
+}

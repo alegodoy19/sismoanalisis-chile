@@ -96,3 +96,17 @@ Estos ajustes reducen operaciones y retrasos, pero la primera consulta al CSN pu
 - La solución solo se presenta como preliminar si además cumple los controles de convergencia, residuos, GAP y condicionamiento ya existentes.
 
 Los umbrales son filtros operativos experimentales, no un estándar de localización oficial. El número mínimo requerido depende de la geometría, la calidad de picks y el modelo de velocidades; aun cumpliendo el conteo, una solución puede ser rechazada por controles de calidad.
+
+
+## Ajuste cartográfico de la v0.7
+
+- La vista principal ofrece dos fondos Esri seleccionables desde el control de capas de Leaflet: Satélite (World Imagery) y Topográfico (World Topographic Map).
+- Se amplía el mapa para ocupar la mayor parte del área operativa en escritorio y una parte dominante de la vista móvil.
+- El zoom se amplía hasta nivel 18 y sus controles se ubican abajo a la derecha para no cubrir el panel de asociación.
+- No se superpone una marca de agua sobre las imágenes. Se conserva la atribución pequeña y legible de Esri y de los proveedores de datos en la esquina inferior del mapa, porque es un requisito de uso de estos servicios.
+- Los servicios de teselas se consumen directamente desde Esri; no se requiere una API key para estas capas raster públicas, pero deben respetarse sus términos, disponibilidad y límites de uso.
+
+Fuentes cartográficas:
+- Esri World Imagery: https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9
+- Esri World Topographic Map: https://www.arcgis.com/home/item.html?id=6e850093c837475e8c23d905ac43b7d0
+- Requisitos de atribución Esri: https://developers.arcgis.com/terms/attribution/
