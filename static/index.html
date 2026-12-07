@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0b1825">
+  <meta name="description" content="Análisis sismológico semiautomático con datos de estaciones del CSN de Chile.">
+  <title>SismoAnálisis Chile</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Manrope:wght@400;500;600;700;800&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-lockup">
+        <div class="brand-mark"><span></span><span></span><span></span></div>
+        <div>
+          <div class="brand-name">SismoAnálisis <span>Chile</span></div>
+          <div class="brand-kicker">LABORATORIO DE SEÑALES SÍSMICAS</div>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div id="connectionBadge" class="connection-badge pending"><i></i><span>Conectando con CSN</span></div>
+        <a class="source-link" href="https://owl.csn.uchile.cl/webrttv-station/" target="_blank" rel="noopener">WebRTTV CSN <span>↗</span></a>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="intro-row">
+        <div>
+          <div class="eyebrow">ANÁLISIS SEMIAUTOMÁTICO <span class="eyebrow-line"></span> V0.3</div>
+          <h1>De la señal al <em>hipocentro.</em></h1>
+          <p class="intro-copy">Consulta estaciones reales del CSN, revisa sus formas de onda y construye una solución preliminar con fases verificables.</p>
+        </div>
+        <div class="time-chip"><span class="pulse-dot"></span><div><small>RELOJ UTC</small><strong id="utcClock">--:--:--</strong></div></div>
+      </section>
+
+      <section class="pipeline" aria-label="Flujo de análisis">
+        <div class="pipeline-step active"><b>01</b><span>Estaciones</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>02</b><span>Señales</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>03</b><span>Fases P / S</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>04</b><span>Hipocentro</span></div>
+      </section>
+
+      <div class="main-grid">
+        <aside class="control-column">
+          <section class="panel query-panel">
+            <div class="panel-heading">
+              <div><span class="section-index">01 / INVENTARIO</span><h2>Buscar estaciones</h2></div>
+              <span class="mini-icon">⌖</span>
+            </div>
+            <p class="panel-help">Consulta el inventario FDSN del CSN según la zona y familia instrumental seleccionadas.</p>
+            <div class="field-grid two">
+              <label>Latitud mínima<input id="minLat" type="number" step="0.1" value="-57"></label>
+              <label>Latitud máxima<input id="maxLat" type="number" step="0.1" value="-17"></label>
+              <label>Longitud mínima<input id="minLon" type="number" step="0.1" value="-110"></label>
+              <label>Longitud máxima<input id="maxLon" type="number" step="0.1" value="-65"></label>
+            </div>
+            <div class="field-grid two compact-gap">
+              <label>Familia de canales<select id="channelFamily"><option value="HH?">Banda ancha · HH?</option><option value="BH?">Banda ancha · BH?</option><option value="HN?">Acelerómetros · HN?</option><option value="EH?">Corto período · EH?</option><option value="LH?">Largo período · LH?</option></select></label>
+              <label>Red<input id="networkCode" type="text" value="*" maxlength="8"></label>
+            </div>
+            <button id="searchStations" class="button primary full"><span class="button-icon">⌕</span> Buscar estaciones <span class="button-arrow">→</span></button>
+            <div id="stationSearchStatus" class="inline-status" role="status">Esperando consulta al inventario del CSN.</div>
+            <div class="station-list-header"><span>ESTACIONES ENCONTRADAS</span><strong id="stationCount">0</strong></div>
+            <div id="stationList" class="station-list empty-list"><div class="empty-state"><span class="empty-glyph">⌁</span><p>Busca estaciones para comenzar.</p></div></div>
+            <div class="selection-footer"><span id="selectedCount">0 seleccionadas</span><span>Máximo 12 por análisis</span></div>
+          </section>
+
+          <section class="panel interval-panel">
+            <div class="panel-heading">
+              <div><span class="section-index">02 / VENTANA TEMPORAL</span><h2>Intervalo del evento</h2></div>
+              <span class="mini-icon">◷</span>
+            </div>
+            <p class="panel-help">Introduce las fechas en UTC. Incluye tiempo previo al evento para caracterizar el ruido de fondo.</p>
+            <label>Inicio UTC<input id="startTime" class="mono-input" type="text" spellcheck="false"></label>
+            <label>Fin UTC<input id="endTime" class="mono-input" type="text" spellcheck="false"></label>
+            <div class="filter-row">
+              <label>Filtro inferior (Hz)<input id="filterLow" type="number" min="0.05" max="20" step="0.1" value="0.5"></label>
+              <label>Filtro superior (Hz)<input id="filterHigh" type="number" min="0.2" max="40" step="0.5" value="10"></label>
+            </div>
+            <button id="analyzeButton" class="button primary full" disabled><span class="button-icon">⌁</span> Descargar y analizar <span class="button-arrow">→</span></button>
+            <div id="analysisStatus" class="inline-status">Selecciona estaciones para habilitar el análisis.</div>
+          </section>
+        </aside>
+
+        <section class="analysis-column">
+          <section class="panel waveform-panel">
+            <div class="panel-heading waveform-heading">
+              <div><span class="section-index">03 / FORMAS DE ONDA</span><h2>Monitor de señales</h2></div>
+              <div class="waveform-tools"><span id="traceCounter" class="counter-pill">0 trazas</span><span id="unitBadge" class="unit-pill">SIN DATOS</span></div>
+            </div>
+            <div class="wave-legend"><span><i class="legend-z"></i>Vertical Z</span><span><i class="legend-n"></i>Horizontal N / 1</span><span><i class="legend-e"></i>Horizontal E / 2</span><span class="legend-hint">Haz clic en una traza para marcar la fase activa.</span></div>
+            <div class="phase-toolbar">
+              <span>MARCA MANUAL</span>
+              <button class="phase-mode active-p" data-phase="P" id="pickP">P · Primaria</button>
+              <button class="phase-mode" data-phase="S" id="pickS">S · Secundaria</button>
+              <span class="phase-toolbar-note">Las marcas automáticas son solo candidatas.</span>
+            </div>
+            <div id="waveformArea" class="waveform-area">
+              <div class="empty-wave"><div class="wave-symbol">∿</div><h3>Sin señales cargadas</h3><p>Busca estaciones, selecciona las que quieras analizar y descarga una ventana MiniSEED desde el CSN.</p></div>
+            </div>
+            <div class="waveform-foot"><span id="waveformSource">Fuente: CSN · FDSN Dataselect</span><span>Visualización filtrada · señal original no alterada en origen</span></div>
+          </section>
+
+          <section class="panel picks-panel">
+            <div class="panel-heading">
+              <div><span class="section-index">04 / CONTROL DE FASES</span><h2>Revisión de llegadas</h2></div>
+              <span id="pickCount" class="counter-pill">0 marcas</span>
+            </div>
+            <p class="panel-help">STA/LTA + AIC propone candidatos. Confirma cada llegada tras revisarla; solo las marcas validadas entran en la localización.</p>
+            <div class="table-wrap">
+              <table class="picks-table">
+                <thead><tr><th>ESTACIÓN</th><th>FASE P · UTC</th><th>FASE S · UTC</th><th>PROCEDENCIA</th><th></th></tr></thead>
+                <tbody id="picksBody"><tr><td colspan="5" class="table-empty">Todavía no hay fases propuestas.</td></tr></tbody>
+              </table>
+            </div>
+            <div class="picks-actions">
+              <div class="picks-config">
+                <span class="review-note"><i></i> Solo se localizan fases confirmadas</span>
+                <label class="model-choice">Modelo de velocidades
+                  <select id="velocityModel"><option value="iasp91">IASP91</option><option value="ak135">AK135</option></select>
+                </label>
+              </div>
+              <button id="locateButton" class="button dark" disabled>Calcular hipocentro <span>→</span></button>
+            </div>
+            <div id="locateStatus" class="inline-status"></div>
+          </section>
+
+          <section class="results-grid" id="resultsSection">
+            <div class="panel solution-panel">
+              <div class="panel-heading">
+                <div><span class="section-index">05 / INVERSIÓN</span><h2>Solución preliminar</h2></div>
+                <span class="result-mark">◎</span>
+              </div>
+              <div id="solutionEmpty" class="solution-empty"><span>◎</span><p>La solución hipocentral aparecerá aquí después de calcularla con las fases revisadas.</p></div>
+              <div id="solutionValues" class="solution-values hidden">
+                <div class="hero-coordinate"><small>LATITUD / LONGITUD</small><strong id="solutionCoords">—</strong></div>
+                <div class="solution-metrics"><div><small>PROFUNDIDAD</small><strong id="solutionDepth">—</strong></div><div><small>TIEMPO DE ORIGEN UTC</small><strong id="solutionOrigin">—</strong></div></div>
+                <div class="quality-line"><span id="qualityLabel">—</span><span id="rmsValue">RMS —</span><span id="gapValue">GAP —</span></div>
+                <div id="solutionSummary" class="solution-summary">—</div>
+                <div id="uncertaintyLine" class="uncertainty-line">Incertidumbre no disponible.</div>
+              </div>
+            </div>
+            <div class="panel magnitude-panel">
+              <div class="panel-heading"><div><span class="section-index">06 / MAGNITUD</span><h2>Estimación ML</h2></div><span class="lock-symbol">▣</span></div>
+              <div class="magnitude-unavailable"><div class="lock-ring">—</div><strong>Calibración pendiente</strong><p>El método descrito por el CSN simula Wood–Anderson (período libre 0,8 s), utiliza estaciones a menos de 600 km y promedia las amplitudes máximas P/S. Aún falta validar la implementación numérica para Chile.</p><a href="https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/" target="_blank" rel="noopener">Consultar metodología CSN ↗</a></div>
+              <div class="magnitude-footer">No se mostrará una magnitud no validada.</div>
+            </div>
+          </section>
+
+          <section class="panel map-panel">
+            <div class="panel-heading"><div><span class="section-index">08 / CONTEXTO ESPACIAL</span><h2>Red sísmica y epicentro</h2></div><span class="mini-icon">⌖</span></div>
+            <p class="panel-help">Estaciones del inventario consultado. Cuando exista una solución, se mostrará el epicentro estimado y su geometría de observación.</p>
+            <div id="networkMap" class="network-map"><div class="map-fallback">El mapa requiere conexión a Internet para cargar la cartografía base.</div></div>
+            <div class="map-legend"><span><i class="map-dot station-dot"></i>Estaciones</span><span><i class="map-dot epicenter-dot"></i>Epicentro estimado</span><span><i class="map-line"></i>Distancias a estaciones utilizadas</span></div>
+          </section>
+
+          <section id="residualPanel" class="panel residual-panel hidden">
+            <div class="panel-heading"><div><span class="section-index">07 / CONTROL DE CALIDAD</span><h2>Residuales por estación</h2></div><button id="exportButton" class="button outline small">Exportar JSON ↗</button></div>
+            <div class="table-wrap"><table class="residual-table"><thead><tr><th>ESTACIÓN</th><th>FASE</th><th>RESIDUAL</th><th>DISTANCIA</th><th>PROCEDENCIA</th></tr></thead><tbody id="residualBody"></tbody></table></div>
+            <div id="solutionWarning" class="warning-note"></div>
+          </section>
+        </section>
+      </div>
+
+      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Herramienta experimental de investigación · v0.3 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
