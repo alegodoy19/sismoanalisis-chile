@@ -3,15 +3,23 @@ from __future__ import annotations
 import io
 import math
 import os
+import re
+import json
+import time
+import queue
+import socket
+import asyncio
+import threading
 from datetime import datetime, timezone
 from typing import Any
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from html.parser import HTMLParser
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,10 +29,10 @@ STATION_URL = f"{CSN_BASE}/station/1/query"
 DATASELECT_URL = f"{CSN_BASE}/dataselect/1/query"
 AVAILABILITY_URL = f"{CSN_BASE}/availability/1/query"
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.4 (research; hosted web app)"})
+HTTP.headers.update({"User-Agent": "SismoAnalisisChile/0.5 (research; hosted web app)"})
 BASE_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title="SismoAnálisis Chile", version="0.4.0")
+app = FastAPI(title="SismoAnálisis Chile", version="0.5.0")
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 
 
@@ -151,7 +159,7 @@ def health():
 
     def probe(name: str, url: str):
         try:
-            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.4"})
+            response = requests.get(url, timeout=5, headers={"User-Agent": "SismoAnalisisChile/0.5"})
             return name, {
                 "ok": response.status_code == 200,
                 "httpStatus": response.status_code,
@@ -167,7 +175,7 @@ def health():
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-        "version": "0.4.0",
+        "version": "0.5.0",
         "source": "CSN FDSN Web Services",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
@@ -363,6 +371,56 @@ def detect_candidate(trace, phase: str):
             "source": "auto",
             "confirmed": False,
             "method": "STA/LTA + refinamiento AIC local",
+            "channel": str(trace.stats.channel),
+            "candidateRatio": round(float(peak), 2),
+        }
+    except Exception:
+        return None
+
+
+def detect_recent_candidate(trace, phase: str, recent_seconds: float = 35.0):
+    """Detect the newest STA/LTA onset in a rolling stream buffer.
+
+    The manual-window detector intentionally returns the earliest arrival in a
+    file. A continuously rolling buffer needs the newest recent onset instead;
+    otherwise an old trigger can mask later events until it leaves the buffer.
+    """
+    try:
+        from obspy.signal.trigger import classic_sta_lta, trigger_onset
+        data = np.asarray(trace.data, dtype=np.float64)
+        sr = float(trace.stats.sampling_rate)
+        if len(data) < int(sr * 8) or sr < 2:
+            return None
+        data = np.nan_to_num(data)
+        sta = max(1, int(0.5 * sr))
+        lta = max(sta + 1, int(8.0 * sr))
+        if len(data) <= lta + 2:
+            return None
+        cft = classic_sta_lta(data, sta, lta)
+        triggers = trigger_onset(cft, 3.5, 1.4)
+        end_time = trace.stats.endtime
+        min_recent = end_time - recent_seconds
+        candidates = []
+        for on, off in triggers:
+            if on <= int(sr * 1.0) or off <= on:
+                continue
+            peak = float(np.max(cft[on:min(off + 1, len(cft))]))
+            if not math.isfinite(peak) or peak < 3.5:
+                continue
+            refined = aic_refine(data, sr, int(on))
+            when = trace.stats.starttime + (float(refined) / sr)
+            if min_recent <= when <= end_time:
+                candidates.append((peak, when))
+        if not candidates:
+            return None
+        peak, when = max(candidates, key=lambda item: item[1])
+        return {
+            "phase": phase,
+            "time": iso_utc(when),
+            "score": round(min(max((peak - 2.5) / 10.0, 0.05), 0.99), 2),
+            "source": "auto",
+            "confirmed": False,
+            "method": "STA/LTA + AIC · ventana móvil",
             "channel": str(trace.stats.channel),
             "candidateRatio": round(float(peak), 2),
         }
@@ -570,7 +628,7 @@ def _monitor_station_cycle(station: StationSelection, start: str, end: str,
         response = requests.post(
             DATASELECT_URL,
             data="\n".join(selection_lines),
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.4"},
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/0.5"},
             timeout=25,
         )
     except requests.RequestException as exc:
@@ -957,6 +1015,766 @@ def locate_solution(picks: list[PickInput], model_name: str):
 @app.post("/api/locate")
 def locate(payload: LocateRequest):
     return locate_solution(payload.picks, payload.model)
+
+
+# -----------------------------------------------------------------------------
+# v0.5: automatic network discovery + SeedLink streaming + FDSN fallback
+# -----------------------------------------------------------------------------
+
+SEEDLINK_HOST = os.getenv("SEEDLINK_HOST", "eew.csn.uchile.cl").strip()
+SEEDLINK_PORT = int(os.getenv("SEEDLINK_PORT", "18000"))
+SEEDLINK_ENABLED = os.getenv("SEEDLINK_ENABLED", "true").strip().lower() not in {"0", "false", "no"}
+MONITOR_INDEX_URL = "https://eew.csn.uchile.cl/seedlink/"
+AUTO_REGION = {
+    "minlatitude": float(os.getenv("AUTO_MIN_LAT", "-57")),
+    "maxlatitude": float(os.getenv("AUTO_MAX_LAT", "-17")),
+    "minlongitude": float(os.getenv("AUTO_MIN_LON", "-80")),
+    "maxlongitude": float(os.getenv("AUTO_MAX_LON", "-66")),
+}
+MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "100"))
+MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "20"))
+FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "35"))
+FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "55"))
+FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "18"))
+
+
+class _SeedLinkMonitorHTMLParser(HTMLParser):
+    """Read station codes and latency from absolute or relative CSN monitor links."""
+    def __init__(self):
+        super().__init__()
+        self.rows: list[tuple[str, str, str]] = []
+        self._in_row = False
+        self._in_cell = False
+        self._in_link = False
+        self._row_text: list[str] = []
+        self._cells: list[str] = []
+        self._cell_text: list[str] = []
+        self._href_station: tuple[str, str] | None = None
+        self._link_text: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        tag = tag.lower()
+        if tag == "tr":
+            self._in_row = True
+            self._in_cell = False
+            self._in_link = False
+            self._row_text = []
+            self._cells = []
+            self._cell_text = []
+            self._href_station = None
+            self._link_text = []
+        elif self._in_row and tag in {"td", "th"}:
+            self._in_cell = True
+            self._cell_text = []
+        elif self._in_row and tag == "a":
+            self._in_link = True
+            href = attrs.get("href", "")
+            match = re.search(r"(?:^|/)([A-Za-z0-9]+)_([A-Za-z0-9]+)\.html(?:$|[?#])", href)
+            if match:
+                self._href_station = (match.group(1).upper(), match.group(2).upper())
+            self._link_text = []
+
+    def handle_data(self, data):
+        if self._in_row:
+            clean = data.strip()
+            if clean:
+                self._row_text.append(clean)
+                if self._in_cell:
+                    self._cell_text.append(clean)
+                if self._in_link:
+                    self._link_text.append(clean)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "a" and self._in_row:
+            self._in_link = False
+        elif tag in {"td", "th"} and self._in_row and self._in_cell:
+            self._cells.append(" ".join(self._cell_text).strip())
+            self._in_cell = False
+            self._cell_text = []
+        elif tag == "tr" and self._in_row:
+            if self._href_station:
+                network, station = self._href_station
+            else:
+                network = self._cells[0].strip().upper() if self._cells else ""
+                station = "".join(self._link_text).strip().upper()
+            if network and station:
+                text = " ".join(self._row_text)
+                durations = re.findall(r"(\d+(?:\.\d+)?)\s*(s|m|h|d)\b", text, flags=re.I)
+                latency = ""
+                if durations:
+                    value, unit = durations[0]
+                    scale = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit.lower()]
+                    latency = str(float(value) * scale)
+                self.rows.append((network, station, latency))
+            self._in_row = False
+            self._in_cell = False
+            self._in_link = False
+            self._row_text = []
+            self._cells = []
+            self._cell_text = []
+            self._href_station = None
+            self._link_text = []
+
+
+def _even_station_sample(stations: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep stations spread along Chile rather than taking a dense local cluster."""
+    if len(stations) <= limit:
+        return stations
+    ordered = sorted(stations, key=lambda x: (float(x["latitude"]), float(x["longitude"])))
+    if limit <= 1:
+        return ordered[:limit]
+    indices = np.linspace(0, len(ordered) - 1, limit, dtype=int)
+    return [ordered[int(i)] for i in indices]
+
+
+def discover_live_stations() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Discover Chile-region broadband streams from CSN FDSN and live SeedLink status."""
+    params = {
+        "format": "xml", "level": "channel", "network": "*",
+        "channel": "HH?,BH?,HN?",
+        "minlatitude": AUTO_REGION["minlatitude"], "maxlatitude": AUTO_REGION["maxlatitude"],
+        "minlongitude": AUTO_REGION["minlongitude"], "maxlongitude": AUTO_REGION["maxlongitude"],
+        "includerestricted": "false",
+    }
+    station_response = fdsn_get(STATION_URL, params, timeout=90)
+    try:
+        root = ET.fromstring(station_response.content)
+    except ET.ParseError as exc:
+        raise RuntimeError("El inventario FDSN del CSN devolvió XML no interpretable.") from exc
+
+    inventory: dict[tuple[str, str], dict[str, Any]] = {}
+    family_rank = {"HH": 0, "BH": 1, "HN": 2}
+    for net in root.iter():
+        if local_name(net.tag) != "Network":
+            continue
+        net_code = net.attrib.get("code", "")
+        for sta in list(net):
+            if local_name(sta.tag) != "Station":
+                continue
+            sta_code = sta.attrib.get("code", "")
+            try:
+                lat = float(child_text(sta, "Latitude", "nan"))
+                lon = float(child_text(sta, "Longitude", "nan"))
+                elev = float(child_text(sta, "Elevation", "0"))
+            except ValueError:
+                continue
+            if not (math.isfinite(lat) and math.isfinite(lon)):
+                continue
+            channel_groups: dict[str, list[dict[str, Any]]] = {}
+            for ch in list(sta):
+                if local_name(ch.tag) != "Channel":
+                    continue
+                code = ch.attrib.get("code", "")
+                family = code[:2]
+                component = code[-1:].upper()
+                if family not in family_rank or component not in {"Z", "N", "E", "1", "2"}:
+                    continue
+                try:
+                    rate = float(child_text(ch, "SampleRate", "nan"))
+                except ValueError:
+                    rate = None
+                channel_groups.setdefault(family, []).append({
+                    "channel": code,
+                    "location": ch.attrib.get("locationCode", ""),
+                    "sampleRate": rate if rate and math.isfinite(rate) else None,
+                })
+            if not channel_groups:
+                continue
+            selected_family = None
+            for family in sorted(channel_groups, key=lambda f: family_rank[f]):
+                comps = {c["channel"][-1:].upper() for c in channel_groups[family]}
+                if "Z" in comps and comps.intersection({"N", "E", "1", "2"}):
+                    selected_family = family
+                    break
+            if selected_family is None:
+                continue
+            channels = sorted(channel_groups[selected_family], key=lambda c: c["channel"])
+            inventory[(net_code, sta_code)] = {
+                "network": net_code, "station": sta_code,
+                "latitude": lat, "longitude": lon, "elevation": elev,
+                "channels": channels, "selector": selected_family + "?",
+                "status": "desconocido", "latencySeconds": None,
+            }
+
+    live_rows: list[tuple[str, str, str]] = []
+    status_page_ok = False
+    try:
+        page = HTTP.get(MONITOR_INDEX_URL, timeout=20)
+        if page.status_code == 200 and page.text:
+            parser = _SeedLinkMonitorHTMLParser()
+            parser.feed(page.text)
+            live_rows = parser.rows
+            status_page_ok = bool(live_rows)
+    except requests.RequestException:
+        pass
+
+    active: dict[tuple[str, str], float] = {}
+    for net_code, sta_code, latency_raw in live_rows:
+        if latency_raw:
+            latency = float(latency_raw)
+            if latency <= 180:
+                active[(net_code, sta_code)] = latency
+
+    if active:
+        matched = set(inventory).intersection(active)
+        # If the station monitor's codes cannot be reconciled with the FDSN
+        # inventory, don't silently discard the entire network.
+        if len(matched) >= 4:
+            chosen = [inventory[key] for key in matched]
+        else:
+            chosen = list(inventory.values())
+            status_page_ok = False
+    else:
+        chosen = list(inventory.values())
+        status_page_ok = False
+
+    chosen.sort(key=lambda x: (float(x["latitude"]), float(x["longitude"])))
+    stream_stations = _even_station_sample(chosen, MAX_SEEDLINK_STATIONS)
+    for row in stream_stations:
+        latency = active.get((row["network"], row["station"]))
+        row["latencySeconds"] = latency
+        row["status"] = "activo" if latency is not None else "sin verificar"
+
+    meta = {
+        "inventoryStations": len(inventory),
+        "activeStationsInMonitor": len(active),
+        "stationsSelected": len(stream_stations),
+        "seedlinkMonitorVerified": status_page_ok,
+        "region": AUTO_REGION,
+    }
+    return stream_stations, meta
+
+
+class _AutoNetworkAssociator:
+    """Conservative multi-station association with a single async solver worker."""
+    def __init__(self, emit):
+        from collections import deque
+        self.emit = emit
+        self.picks = deque(maxlen=500)
+        self.attempted: set[str] = set()
+        self.events: list[dict[str, Any]] = []
+        self.last_attempt = 0.0
+        self._lock = threading.Lock()
+        self._solve_lock = threading.Lock()
+
+    def add(self, pick: dict[str, Any]):
+        with self._lock:
+            t = parse_utc(pick["time"]).timestamp()
+            for old in self.picks:
+                if (old["network"], old["station"], old["phase"]) == (pick["network"], pick["station"], pick["phase"]):
+                    if abs(parse_utc(old["time"]).timestamp() - t) <= 5:
+                        return
+            self.picks.append(pick)
+            self.picks = type(self.picks)(
+                [p for p in self.picks if parse_utc(p["time"]).timestamp() >= t - 210], maxlen=500
+            )
+        self._try_solve()
+
+    def _try_solve(self):
+        now = time.time()
+        if now - self.last_attempt < 12 or self._solve_lock.locked():
+            return
+        with self._lock:
+            if now - self.last_attempt < 12 or self._solve_lock.locked():
+                return
+            recent = list(self.picks)
+        if len(recent) < 5:
+            return
+        p_rows = sorted([p for p in recent if p["phase"] == "P"], key=lambda p: p["time"])
+        if len(p_rows) < 4:
+            return
+
+        for anchor in p_rows[:8]:
+            anchor_t = parse_utc(anchor["time"]).timestamp()
+            cluster = [p for p in recent if anchor_t - 8 <= parse_utc(p["time"]).timestamp() <= anchor_t + 180]
+            by_station: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+            for p in sorted(cluster, key=lambda item: (item["phase"], item["time"])):
+                key = (p["network"], p["station"])
+                by_station.setdefault(key, {})
+                if p["phase"] not in by_station[key]:
+                    by_station[key][p["phase"]] = p
+            selected: list[dict[str, Any]] = []
+            for phases in by_station.values():
+                p_pick = phases.get("P")
+                s_pick = phases.get("S")
+                if p_pick:
+                    selected.append(p_pick)
+                if p_pick and s_pick:
+                    delta = parse_utc(s_pick["time"]).timestamp() - parse_utc(p_pick["time"]).timestamp()
+                    if 0.8 <= delta <= 180:
+                        selected.append(s_pick)
+            unique_stations = {(p["network"], p["station"]) for p in selected}
+            p_count = sum(1 for p in selected if p["phase"] == "P")
+            s_count = sum(1 for p in selected if p["phase"] == "S")
+            if len(unique_stations) < 4 or p_count < 4 or s_count < 1:
+                continue
+            signature = "|".join(sorted(
+                f"{p['network']}.{p['station']}.{p['phase']}.{p['time']}" for p in selected
+            ))
+            with self._lock:
+                if signature in self.attempted or not self._solve_lock.acquire(blocking=False):
+                    continue
+                if len(self.attempted) > 2000:
+                    self.attempted.clear()
+                self.attempted.add(signature)
+                self.last_attempt = now
+            thread = threading.Thread(
+                target=self._solve_cluster,
+                args=(selected, len(unique_stations)),
+                name="sismo-auto-location", daemon=True,
+            )
+            thread.start()
+            return
+
+    def _solve_cluster(self, selected: list[dict[str, Any]], station_count: int):
+        try:
+            solver_picks = [PickInput(
+                network=p["network"], station=p["station"], latitude=p["latitude"],
+                longitude=p["longitude"], elevation=p.get("elevation", 0),
+                phase=p["phase"], time=p["time"], source="auto", confirmed=True,
+            ) for p in selected]
+            try:
+                solution = locate_solution(solver_picks, "iasp91")
+            except Exception as exc:
+                detail = getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__
+                self.emit({"type": "association", "status": "sin_solucion", "message": str(detail)[:180],
+                           "stations": station_count, "picks": len(selected)})
+                return
+            condition = solution.get("conditionNumber")
+            accepted = bool(
+                solution.get("converged")
+                and condition is not None and condition < 1e6
+                and not solution.get("depthAtSearchBoundary")
+                and solution.get("rmsSeconds", 999) <= 2.5
+                and solution.get("azimuthalGapDeg", 360) <= 270
+                and solution.get("usedStations", 0) >= 4
+            )
+            if not accepted:
+                self.emit({"type": "association", "status": "debil",
+                           "message": "Las llegadas todavía no producen una solución con calidad suficiente.",
+                           "stations": station_count, "picks": len(selected),
+                           "rmsSeconds": solution.get("rmsSeconds"),
+                           "azimuthalGapDeg": solution.get("azimuthalGapDeg")})
+                return
+            origin = solution["originTime"]
+            lat = float(solution["latitude"])
+            lon = float(solution["longitude"])
+            origin_ts = parse_utc(origin).timestamp()
+            detected_event = None
+            with self._lock:
+                duplicate_index = None
+                for index, old in enumerate(self.events):
+                    old_solution = old.get("solution", {})
+                    try:
+                        old_ts = parse_utc(old_solution["originTime"]).timestamp()
+                        old_lat, old_lon = float(old_solution["latitude"]), float(old_solution["longitude"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    mean_lat = math.radians((lat + old_lat) / 2.0)
+                    dy = (lat - old_lat) * 111.32
+                    dx = (lon - old_lon) * 111.32 * math.cos(mean_lat)
+                    horizontal_km = math.hypot(dx, dy)
+                    # A duplicate must agree in both origin time and epicentral area.
+                    # This avoids merging two distinct earthquakes that happen close in time.
+                    if abs(old_ts - origin_ts) <= 45 and horizontal_km <= 75:
+                        duplicate_index = index
+                        break
+
+                event = {
+                    "id": f"SC-{int(origin_ts)}-{lat:+.2f}-{lon:+.2f}",
+                    "detectedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "status": "preliminar",
+                    "stationCount": solution.get("usedStations", station_count),
+                    "pickCount": solution.get("usedPicks", len(selected)),
+                    "solution": solution,
+                    "picks": selected,
+                    "reviewStatus": "Automático experimental; requiere revisión sismológica.",
+                }
+                if duplicate_index is not None:
+                    previous = self.events[duplicate_index]
+                    previous_solution = previous.get("solution", {})
+                    new_is_better = (
+                        event["stationCount"] > previous.get("stationCount", 0)
+                        or (event["stationCount"] == previous.get("stationCount", 0)
+                            and float(solution.get("rmsSeconds", 999)) < float(previous_solution.get("rmsSeconds", 999)))
+                    )
+                    if not new_is_better:
+                        return
+                    event["id"] = previous["id"]
+                    event["updateOf"] = previous.get("detectedAt")
+                    self.events[duplicate_index] = event
+                else:
+                    self.events.append(event)
+                    self.events = self.events[-50:]
+                detected_event = event
+            self.emit({"type": "event", "event": detected_event, "updated": duplicate_index is not None})
+        finally:
+            self._solve_lock.release()
+
+
+class _AutomaticMonitorWorker:
+    """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
+    def __init__(self, out_queue: queue.Queue):
+        self.out_queue = out_queue
+        self.stop_event = threading.Event()
+        self.client = None
+        self.thread: threading.Thread | None = None
+        self.stations: list[dict[str, Any]] = []
+        self.station_map: dict[tuple[str, str], dict[str, Any]] = {}
+        self.buffers: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        self.last_pick_eval: dict[tuple[str, str, str, str], float] = {}
+        self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
+        self.pick_signatures: set[str] = set()
+        self.associator = _AutoNetworkAssociator(self.emit)
+        self.mode = ""
+
+    def emit(self, payload: dict[str, Any]):
+        try:
+            self.out_queue.put_nowait(payload)
+        except queue.Full:
+            try:
+                self.out_queue.get_nowait()
+                self.out_queue.put_nowait(payload)
+            except Exception:
+                pass
+
+    def stop(self):
+        self.stop_event.set()
+        try:
+            conn = getattr(self.client, "conn", None)
+            if conn is not None:
+                # Tell ObsPy's collect loop to terminate, then interrupt a
+                # blocking socket read so it can observe the termination flag.
+                try:
+                    conn.terminate()
+                except Exception:
+                    pass
+                sock = getattr(conn, "socket", None)
+                if sock:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except Exception:
+                        pass
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def run(self):
+        self.emit({"type": "status", "status": "discovering", "message": "Descubriendo automáticamente estaciones del CSN en Chile…"})
+        try:
+            self.stations, meta = discover_live_stations()
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                self.emit({"type": "error", "message": f"No se pudo descubrir la red del CSN: {str(exc)[:250]}"})
+            return
+        if self.stop_event.is_set():
+            return
+        if not self.stations:
+            self.emit({"type": "error", "message": "No se encontraron estaciones con canales verticales y horizontales en la región configurada."})
+            return
+        station_payload = [{
+            "network": s["network"], "station": s["station"],
+            "latitude": s["latitude"], "longitude": s["longitude"],
+            "elevation": s["elevation"], "channels": s["channels"],
+            "selector": s["selector"], "status": s["status"],
+            "latencySeconds": s["latencySeconds"],
+        } for s in self.stations]
+        self.station_map = {(s["network"], s["station"]): s for s in self.stations}
+        self.emit({"type": "stations", "stations": station_payload, "meta": meta})
+
+        if SEEDLINK_ENABLED:
+            try:
+                self._run_seedlink()
+                return
+            except Exception as exc:
+                if self.stop_event.is_set():
+                    return
+                self.emit({"type": "status", "status": "fallback", "message": (
+                    f"No se pudo abrir SeedLink externo en {SEEDLINK_HOST}:{SEEDLINK_PORT} ({str(exc)[:140]}). "
+                    "Se activa el respaldo automático FDSN DataSelect; no es un flujo continuo."
+                )})
+        self._run_fdsn_fallback()
+
+    def _run_seedlink(self):
+        if self.stop_event.is_set():
+            return
+        from obspy.clients.seedlink.easyseedlink import create_client
+        server = f"{SEEDLINK_HOST}:{SEEDLINK_PORT}"
+        # Bound the initial TCP probe: the public CSN monitor proves that a
+        # SeedLink feed exists, but the external client endpoint is not yet
+        # published/verified. An inaccessible port must fall back quickly.
+        try:
+            with socket.create_connection((SEEDLINK_HOST, SEEDLINK_PORT), timeout=8):
+                pass
+        except OSError as exc:
+            raise RuntimeError(f"No hay acceso TCP al endpoint candidato: {exc}") from exc
+        client = create_client(server, on_data=self._on_trace,
+                               on_seedlink_error=self._on_seedlink_error,
+                               on_terminate=self._on_seedlink_terminate)
+        self.client = client
+        sock = getattr(getattr(client, "conn", None), "socket", None)
+        if sock is not None:
+            sock.settimeout(12)
+        try:
+            # Multi-station mode is required by EasySeedLinkClient.select_stream.
+            capabilities = list(client.capabilities)
+        except Exception as exc:
+            raise RuntimeError(f"El servidor no entregó capacidades SeedLink compatibles: {exc}") from exc
+        selected = 0
+        failures = []
+        for station in self.stations:
+            if self.stop_event.is_set():
+                break
+            try:
+                client.select_stream(station["network"], station["station"], station["selector"])
+                selected += 1
+            except Exception as exc:
+                failures.append(f"{station['network']}.{station['station']}: {str(exc)[:70]}")
+        if selected < 4:
+            raise RuntimeError(f"SeedLink no aceptó suficientes suscripciones ({selected}/{len(self.stations)}).")
+        if sock is not None:
+            sock.settimeout(None)
+        self.mode = "seedlink"
+        self.emit({"type": "status", "status": "streaming", "mode": "seedlink",
+                   "message": f"Flujo SeedLink conectado: {selected} estaciones suscritas.",
+                   "server": server, "capabilities": capabilities,
+                   "subscriptionFailures": failures[:10]})
+        client.run()
+        if not self.stop_event.is_set():
+            raise RuntimeError("La conexión SeedLink terminó inesperadamente.")
+
+    def _on_seedlink_error(self):
+        # ObsPy EasySeedLinkClient invokes this callback without arguments.
+        self.emit({"type": "status", "status": "seedlink_error", "message": "El servidor SeedLink devolvió un paquete de error; se mantiene la escucha."})
+
+    def _on_seedlink_terminate(self):
+        if not self.stop_event.is_set():
+            self.emit({"type": "status", "status": "seedlink_closed", "message": "El servidor SeedLink cerró la conexión."})
+
+    def _on_trace(self, trace):
+        try:
+            self._process_trace(trace)
+        except Exception as exc:
+            self.emit({"type": "status", "status": "processing_warning", "message": f"No se pudo procesar una traza: {str(exc)[:140]}"})
+
+    def _process_trace(self, trace):
+        from obspy import Trace
+        net = str(getattr(trace.stats, "network", ""))
+        sta = str(getattr(trace.stats, "station", ""))
+        loc = str(getattr(trace.stats, "location", ""))
+        cha = str(getattr(trace.stats, "channel", ""))
+        key = (net, sta, loc, cha)
+        meta = self.station_map.get((net, sta))
+        if not meta or not len(trace.data):
+            return
+        sr = float(trace.stats.sampling_rate)
+        data = np.asarray(trace.data, dtype=np.float64)
+        start_ts = float(trace.stats.starttime.timestamp)
+        buf = self.buffers.get(key)
+        if buf is None or abs(float(buf["sr"]) - sr) > 1e-6:
+            self.buffers[key] = {"data": data.copy(), "start": trace.stats.starttime, "sr": sr, "last_end": start_ts + len(data) / sr}
+        else:
+            expected = float(buf["last_end"])
+            delta = start_ts - expected
+            if delta > max(0.25, 2.0 / sr) or delta < -max(2.0 / sr, 0.25):
+                # Large gaps and out-of-order segments reset the detector buffer.
+                self.buffers[key] = {"data": data.copy(), "start": trace.stats.starttime, "sr": sr, "last_end": start_ts + len(data) / sr}
+            else:
+                overlap = max(0, int(round(-delta * sr)))
+                new_data = data[overlap:] if overlap < len(data) else np.asarray([], dtype=np.float64)
+                if new_data.size:
+                    buf["data"] = np.concatenate((buf["data"], new_data))
+                    buf["last_end"] = start_ts + len(data) / sr
+                max_samples = int(sr * 100)
+                if len(buf["data"]) > max_samples:
+                    trim = len(buf["data"]) - max_samples
+                    buf["data"] = buf["data"][trim:]
+                    buf["start"] = buf["start"] + (trim / sr)
+        current = self.buffers[key]
+        now = time.time()
+        comp = cha[-1:].upper()
+        if len(current["data"]) >= int(sr * 10) and now - self.last_pick_eval.get(key, 0) >= 4:
+            self.last_pick_eval[key] = now
+            if comp in {"Z", "N", "E", "1", "2"}:
+                try:
+                    analysis_trace = Trace(data=np.asarray(current["data"], dtype=np.float64).copy(), header={
+                        "network": net, "station": sta, "location": loc, "channel": cha,
+                        "sampling_rate": sr, "starttime": current["start"],
+                    })
+                    analysis_trace.detrend("demean")
+                    analysis_trace.detrend("linear")
+                    high = min(10.0, sr * 0.42)
+                    if high > 0.6:
+                        analysis_trace.filter("bandpass", freqmin=0.5, freqmax=high, corners=3, zerophase=True)
+                    phase = "P" if comp == "Z" else "S"
+                    candidate = detect_recent_candidate(analysis_trace, phase, recent_seconds=95.0)
+                    if candidate and float(candidate.get("candidateRatio", 0)) >= 4.0:
+                        when = parse_utc(candidate["time"]).timestamp()
+                        sig = f"{net}.{sta}.{phase}.{round(when / 3)}"
+                        if sig not in self.pick_signatures:
+                            if len(self.pick_signatures) > 5000:
+                                self.pick_signatures.clear()
+                            self.pick_signatures.add(sig)
+                            pick = {
+                                **candidate, "network": net, "station": sta,
+                                "latitude": meta["latitude"], "longitude": meta["longitude"],
+                                "elevation": meta.get("elevation", 0), "confirmed": False,
+                            }
+                            self.emit({"type": "pick", "pick": pick})
+                            self.associator.add(pick)
+                except Exception:
+                    pass
+
+        if now - self.last_trace_emit.get(key, 0) >= 10:
+            self.last_trace_emit[key] = now
+            samples = downsample(np.asarray(current["data"]), max_points=220)
+            peak = float(np.nanmax(np.abs(current["data"]))) if len(current["data"]) else 0.0
+            self.emit({"type": "trace", "network": net, "station": sta, "channel": cha,
+                       "start": iso_utc(current["start"]), "end": iso_utc(trace.stats.endtime),
+                       "sampleRate": sr, "samples": samples, "peak": peak,
+                       "lat": meta["latitude"], "lon": meta["longitude"]})
+
+    def _run_fdsn_fallback(self):
+        stations = _even_station_sample(self.stations, MAX_FDSN_FALLBACK_STATIONS)
+        if len(stations) < 4:
+            self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos cuatro estaciones con canales de tres componentes."})
+            return
+        self.mode = "fdsn_poll"
+        self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
+                   "message": (f"Respaldo FDSN automático: {len(stations)} estaciones consultadas en ventanas de "
+                               f"{FDSN_WINDOW_SECONDS} s cada {FDSN_POLL_INTERVAL} s. No es transmisión continua."),
+                   "server": "CSN FDSN DataSelect"})
+        from obspy import read, UTCDateTime
+        while not self.stop_event.is_set():
+            cycle_start = time.monotonic()
+            end_dt = datetime.now(timezone.utc).timestamp() - FDSN_DATA_DELAY_SECONDS
+            start_dt = end_dt - FDSN_WINDOW_SECONDS
+            start_iso = datetime.fromtimestamp(start_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            end_iso = datetime.fromtimestamp(end_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            lines = []
+            for station in stations:
+                for ch in station["channels"]:
+                    location = ch["location"] if ch["location"] else "--"
+                    lines.append(f"{station['network']} {station['station']} {location} {ch['channel']} {start_iso} {end_iso}")
+            try:
+                response = HTTP.post(DATASELECT_URL, data="\n".join(lines),
+                                     headers={"Content-Type": "text/plain"}, timeout=90)
+                if response.status_code == 204 or not response.content:
+                    self.emit({"type": "cycle", "status": "sin_datos", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
+                               "message": "El CSN no devolvió muestras para la ventana reciente; se reintentará."})
+                elif response.status_code >= 400:
+                    raise RuntimeError(f"CSN DataSelect HTTP {response.status_code}: {response.text[:180]}")
+                else:
+                    if self.stop_event.is_set():
+                        break
+                    stream = read(io.BytesIO(response.content), format="MSEED")
+                    stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso), pad=False, nearest_sample=False)
+                    for trace in stream:
+                        if self.stop_event.is_set():
+                            break
+                        self._process_trace(trace)
+                    self.emit({"type": "cycle", "status": "ok", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
+                               "traceCount": len(stream), "stationCount": len(stations),
+                               "window": {"start": start_iso, "end": end_iso}})
+            except Exception as exc:
+                self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
+                           "message": str(exc)[:220]})
+            elapsed = time.monotonic() - cycle_start
+            self.stop_event.wait(max(3.0, FDSN_POLL_INTERVAL - elapsed))
+
+
+_monitor_lock = threading.Lock()
+_monitor_worker: _AutomaticMonitorWorker | None = None
+
+
+@app.get("/api/monitor/config")
+def monitor_config():
+    return {
+        "applicationVersion": "0.5.0",
+        "mode": "automatic-network-monitor",
+        "seedlinkEnabled": SEEDLINK_ENABLED,
+        "seedlinkHost": SEEDLINK_HOST,
+        "seedlinkPort": SEEDLINK_PORT,
+        "seedlinkPortIsStandardNotCSNConfirmed": True,
+        "region": AUTO_REGION,
+        "maxSeedLinkStations": MAX_SEEDLINK_STATIONS,
+        "maxFdsnFallbackStations": MAX_FDSN_FALLBACK_STATIONS,
+        "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
+        "fdsnWindowSeconds": FDSN_WINDOW_SECONDS,
+    }
+
+
+@app.websocket("/ws/monitor")
+async def websocket_monitor(websocket: WebSocket):
+    global _monitor_worker
+    await websocket.accept()
+    if not _monitor_lock.acquire(blocking=False):
+        await websocket.send_json({"type": "error", "message": "Ya existe una sesión de monitoreo activa en este servicio. Cierra la otra pestaña e inténtalo de nuevo."})
+        await websocket.close(code=1013)
+        return
+    out_queue: queue.Queue = queue.Queue(maxsize=2500)
+    worker = _AutomaticMonitorWorker(out_queue)
+    _monitor_worker = worker
+    thread = threading.Thread(target=worker.run, name="sismo-live-monitor", daemon=True)
+
+    async def send_events():
+        while True:
+            try:
+                payload = await asyncio.to_thread(out_queue.get, True, 0.6)
+            except queue.Empty:
+                continue
+            await websocket.send_json(payload)
+
+    sender = None
+    try:
+        # Send the handshake before starting the worker/sender task so only one
+        # coroutine writes to the WebSocket at a time.
+        await websocket.send_json({"type": "status", "status": "connected", "message": "Sesión web establecida; iniciando descubrimiento automático de estaciones."})
+        thread.start()
+        sender = asyncio.create_task(send_events())
+        while True:
+            try:
+                raw = await asyncio.wait_for(websocket.receive_text(), timeout=25)
+            except asyncio.TimeoutError:
+                continue
+            try:
+                message = json.loads(raw)
+            except Exception:
+                message = {}
+            if message.get("type") == "stop":
+                break
+            if message.get("type") == "ping":
+                try:
+                    out_queue.put_nowait({"type": "pong", "utc": iso_utc(datetime.now(timezone.utc))})
+                except queue.Full:
+                    pass
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        worker.stop()
+        try:
+            if sender is not None:
+                sender.cancel()
+                await asyncio.gather(sender, return_exceptions=True)
+        except Exception:
+            pass
+        try:
+            thread.join(timeout=3)
+        except Exception:
+            pass
+        _monitor_worker = None
+        _monitor_lock.release()
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

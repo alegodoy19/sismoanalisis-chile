@@ -29,7 +29,7 @@
 @media(max-width:590px){.model-choice{flex-wrap:wrap}}
 
 
-/* v0.4: low-cost, browser-session seismic monitor */
+/* v0.5: low-cost, browser-session seismic monitor */
 .monitor-panel{border-color:#cbdedc;background:#fbfdfd}
 .monitor-badge{font:700 8px var(--mono);letter-spacing:.09em;padding:6px 8px;border-radius:6px}
 .monitor-badge.idle{background:#eef1f2;color:#7b8991}
@@ -66,3 +66,34 @@
 .monitor-event-meta{font:8px var(--mono);line-height:1.55;color:#7c8c95;margin-top:4px}
 .monitor-disclaimer{font-size:8px;line-height:1.6;color:#9a9386;margin:10px 0 0;padding-top:9px;border-top:1px solid #eee9df}
 @media(max-width:590px){.monitor-buttons{flex-direction:column}.monitor-config label{max-width:none}.monitor-metrics strong{font-size:15px}}
+
+
+/* v0.5: network-wide live monitor */
+.monitor-live-panel{border-color:#bcd7d5;background:#fbfdfd}
+.monitor-mode-line{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 12px;font:8px var(--mono);color:#82939d}
+.monitor-mode-badge{display:inline-flex;padding:6px 9px;border-radius:6px;background:#eef2f3;color:#778891;font-weight:700;letter-spacing:.08em}
+.monitor-mode-badge.pending{background:#f7f0e3;color:#a47a44}
+.monitor-mode-badge.live{background:#def1e9;color:#23765e}
+.monitor-mode-badge.fallback{background:#eaf0f4;color:#56758a}
+.monitor-mode-badge.error{background:#f8e9e6;color:#a95d55}
+.monitor-station-row small{display:block;font:7px var(--mono);color:#92a0a8;margin-top:4px}
+.monitor-station-row>span:first-child{min-width:0}
+.monitor-station-row strong{display:block}
+.monitor-station-pill{max-width:52%;text-align:right;line-height:1.3}
+.monitor-live-traces{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;max-height:420px;overflow:auto}
+.monitor-trace-row{min-width:0;padding:8px;border:1px solid #e5ecee;border-radius:8px;background:#fff}
+.monitor-trace-title,.monitor-trace-foot{display:flex;justify-content:space-between;gap:6px;align-items:center}
+.monitor-trace-title strong{font:600 8px var(--mono);color:#385466}
+.monitor-trace-title span,.monitor-trace-foot{font:7px var(--mono);color:#8c9aa3}
+.monitor-trace-row svg{display:block;width:100%;height:42px;margin-top:5px;background:linear-gradient(to bottom,transparent 49%,#e9eff0 50%,transparent 51%)}
+.monitor-trace-row svg line{stroke:#e5ebed;stroke-width:.7}
+.monitor-trace-row polyline{fill:none;stroke-width:1;vector-effect:non-scaling-stroke}
+.monitor-trace-row polyline.z{stroke:#087f83}
+.monitor-trace-row polyline.h{stroke:#d18a4a}
+.monitor-trace-foot{margin-top:3px}
+.monitor-station-status{max-height:300px}
+@media(max-width:700px){.monitor-live-traces{grid-template-columns:1fr}.monitor-mode-line{align-items:flex-start;flex-direction:column}}
+
+/* v0.5 layout: national monitor is the primary full-width workspace */
+.monitor-live-panel{margin-bottom:18px}
+@media(min-width:1100px){.monitor-live-traces{grid-template-columns:repeat(3,minmax(0,1fr))}}

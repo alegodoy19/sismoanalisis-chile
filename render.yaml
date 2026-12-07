@@ -10,3 +10,19 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
+      - key: SEEDLINK_HOST
+        value: eew.csn.uchile.cl
+      - key: SEEDLINK_PORT
+        value: "18000"
+      - key: SEEDLINK_ENABLED
+        value: "true"
+      - key: MAX_SEEDLINK_STATIONS
+        value: "100"
+      - key: MAX_FDSN_FALLBACK_STATIONS
+        value: "20"
+      - key: FDSN_POLL_INTERVAL
+        value: "35"
+      - key: FDSN_WINDOW_SECONDS
+        value: "55"
+      - key: FDSN_DATA_DELAY_SECONDS
+        value: "18"

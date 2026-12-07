@@ -1,0 +1,25 @@
+SISMOANÁLISIS CHILE — CAMBIOS v0.5
+
+- Sustitución del monitoreo dependiente de estación seleccionada por descubrimiento automático regional desde FDSN Station.
+- Cruce opcional con la página pública Monitor de SeedLink del CSN para estado/latencia reciente.
+- Nuevo WebSocket /ws/monitor para mantener una sesión de recepción en vivo con keepalive desde el navegador.
+- Conexión SeedLink TCP mediante ObsPy EasySeedLinkClient cuando el CSN permite acceso externo.
+- Respaldo automático FDSN DataSelect en ventanas periódicas si SeedLink TCP no está disponible; se etiqueta expresamente como polling y no como flujo continuo.
+- Búferes por estación/canal, monitor de trazas, estado de estaciones y detección STA/LTA + AIC.
+- Asociación preliminar P/S entre estaciones y tentativa de localización TauP IASP91 con filtros de calidad.
+- La interfaz ya no requiere escoger estaciones para iniciar el monitor nacional.
+
+LIMITACIONES
+- La dirección/puerto TCP de SeedLink del CSN no se publica en la página de estado y debe confirmarse por conexión efectiva desde Render. Host inicial eew.csn.uchile.cl:18000 es un intento basado en el host FDSN y el puerto estándar SeedLink, no un dato de acceso confirmado por el CSN.
+- El respaldo FDSN no es continuo; consulta ventanas automáticas de una muestra geográfica de estaciones.
+- Magnitud ML/mb/Ms/Mw sigue pendiente de calibración.
+- Detección/localización experimental, no oficial ni para alertas.
+- El monitoreo funciona solo mientras la sesión web está abierta; Render Free mantiene limitaciones de reinicios y horas mensuales.
+- El monitor nacional se mueve al inicio de la interfaz y queda como función principal; las herramientas de selección/análisis manual pasan a ser complementarias.
+- El detector en búfer móvil busca el disparo más reciente para que una llegada antigua no oculte detecciones posteriores.
+- La inversión automática se ejecuta en un hilo separado para no bloquear la recepción de MiniSEED.
+- El botón Detener solicita terminación al cliente SeedLink y libera la lectura del socket.
+- Se amplió la lectura del estado público del CSN para tolerar enlaces absolutos y relativos en el listado de estaciones.
+
+- Deduplicación de eventos por proximidad temporal y espacial, con actualización de la solución cuando mejora la cobertura o el RMS.
+- Escrituras WebSocket serializadas para evitar envíos concurrentes durante el inicio de la sesión.

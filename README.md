@@ -1,79 +1,72 @@
-# SismoAnálisis Chile — Web App v0.4 — Monitoreo automático por sesión
+# SismoAnálisis Chile — Web App v0.5
 
-Aplicación web alojada para analizar formas de onda reales de la Red Sismológica Nacional mediante los servicios FDSN del CSN. El usuario final solo necesita un navegador: **no debe instalar Python, ObsPy ni ningún programa en su computador**. Python, ObsPy y SciPy se ejecutan únicamente en el servidor remoto.
+Monitor sismológico web de investigación para Chile. No requiere instalar Python ni ObsPy en el computador del usuario. El procesamiento se ejecuta en Render y el navegador muestra el estado, las estaciones, las señales recientes, las detecciones y las soluciones preliminares.
 
-## Funciones
+## Qué cambia en v0.5
 
-- Consulta de estaciones/canales del CSN mediante FDSN Station.
-- Modo Monitor por sesión: consultas periódicas a ventanas recientes FDSN DataSelect desde el navegador.
-- Detección experimental de candidatos P/S por STA/LTA + refinamiento AIC en ventanas cortas.
-- Intento de localización automática conservador cuando hay al menos cuatro estaciones con fases P y una fase S, con etiqueta de revisión y controles de calidad.
-- Historial de monitor y exportación JSON local desde el navegador.
-- Descarga de MiniSEED mediante FDSN DataSelect.
-- Procesamiento con ObsPy, filtrado y corrección instrumental cuando los metadatos lo permiten.
-- Detección preliminar STA/LTA + AIC y revisión manual obligatoria de picks P/S.
-- Localización hipocentral experimental con TauP (IASP91/AK135).
-- Diagnósticos de residuos, RMS, gap azimutal, condición numérica e incertidumbre formal indicativa.
-- Mapa de estaciones y epicentro preliminar.
-- Exportación JSON del análisis.
+- Descubre automáticamente estaciones y canales del CSN en el dominio geográfico chileno (17–57° S; 66–80° O).
+- Lee el monitor público de SeedLink del CSN para intentar identificar estaciones con latencia reciente y lo cruza con el inventario FDSN.
+- Intenta una conexión SeedLink TCP desde el servidor (`SEEDLINK_HOST`, `SEEDLINK_PORT`). Si está disponible, recibe MiniSEED en flujo continuo usando ObsPy EasySeedLink.
+- Si SeedLink no es accesible desde el alojamiento, activa un respaldo FDSN DataSelect automático con ventanas solapadas, sin exigir selección manual de estaciones. Este respaldo es de actualización periódica, NO es un flujo continuo ni tiene la misma latencia que SeedLink.
+- Procesa canales verticales y horizontales, mantiene búferes por canal, propone candidatos P/S mediante STA/LTA + AIC y evita duplicados.
+- Asocia llegadas de varias estaciones e intenta una localización hipocentral TauP IASP91. Solo muestra eventos con criterios preliminares de convergencia, residuales, GAP y condición numérica; siempre requieren revisión.
+- Emite el estado por WebSocket al navegador. Se requiere mantener abierta la pestaña durante la sesión.
+- Conserva el análisis manual, selección de estaciones, revisión de fases, exportación y mapa.
 
-## Despliegue recomendado: Render Blueprint
+## Configuración de SeedLink: dato importante
 
-Este proyecto incluye `render.yaml`, `.python-version` y `Procfile`. Para publicarlo: 
+El host configurado inicialmente es `eew.csn.uchile.cl` y el puerto `18000`, que es el puerto TCP por defecto del protocolo SeedLink sin cifrar. **El monitor web público del CSN demuestra que existe un sistema SeedLink y muestra latencias, pero no publica expresamente en su página la dirección/puerto autorizados para clientes externos. Por tanto, el acceso TCP desde Render no se considera confirmado hasta que el panel muestre `SEEDLINK · FLUJO CONTINUO`.**
 
-1. Crea un repositorio nuevo en GitHub llamado `sismoanalisis-chile` (público si utilizas el plan Free de GitHub Pages/Render para código abierto).
-2. Sube el contenido completo de esta carpeta a la raíz del repositorio. No incluyas `.venv` ni `__pycache__`.
-3. En Render, selecciona **New → Blueprint** y conecta ese repositorio.
-4. Render leerá `render.yaml`; selecciona el plan Free y confirma la creación del servicio.
-5. Cuando el despliegue termine, abre la URL `https://<nombre-del-servicio>.onrender.com`.
-6. Verifica `/api/health`: debe mostrar el estado real de los tres servicios FDSN del CSN.
+Si el CSN utiliza otro host/puerto o restringe clientes externos, Render probará el endpoint configurado y caerá automáticamente al modo FDSN. Para cambiarlo, ajusta `SEEDLINK_HOST` y `SEEDLINK_PORT` en Environment de Render cuando el CSN confirme los datos de acceso.
 
-También puedes crear un **Web Service** manual con estos valores:
+## Despliegue en Render
 
-- Runtime: `Python 3`
+- Runtime: Python 3
 - Build command: `pip install -r requirements.txt`
 - Start command: `uvicorn app:app --host 0.0.0.0 --port $PORT`
 - Health check path: `/api/health`
+- WebSocket: `/ws/monitor`
 
-Render ejecuta Python en su infraestructura remota; no en el PC del usuario. El servidor gratuito se suspende tras 15 minutos sin tráfico y puede tardar alrededor de un minuto en despertar al recibir una nueva visita. El sistema Free es adecuado para pruebas, no para operación crítica.
+El `render.yaml` incluye variables iniciales. No necesitas crear un nuevo servicio: sube el contenido de esta carpeta al repositorio actual y Render desplegará el commit.
 
-## Modo Monitor v0.4 (sin servicios de pago)
+## Uso
 
-El Modo Monitor funciona mientras el usuario mantiene abierta la página. El navegador solicita un ciclo, espera a que termine y recién entonces programa el siguiente para evitar llamadas simultáneas. Valores iniciales: ventana de 120 s, retardo de datos de 20 s y intervalo objetivo seleccionable de 60/90/120 s (sin solapar ciclos; si un ciclo tarda más que el intervalo, el siguiente comienza al terminar el anterior). Se requieren al menos 4 estaciones y se admiten hasta 6 por ciclo para mantener acotados el tráfico de salida y el uso del servidor gratuito. El backend limita la concurrencia a cuatro descargas.
+1. Abre la aplicación y pulsa **Iniciar monitor nacional**. No hay que escoger estaciones.
+2. El servidor consulta el inventario, intenta identificar estaciones recientes y prueba SeedLink.
+3. Si SeedLink conecta, la interfaz mostrará `SEEDLINK · FLUJO CONTINUO` y comenzarán a recibirse paquetes MiniSEED.
+4. Si SeedLink no conecta, la interfaz mostrará `FDSN · VENTANAS AUTOMÁTICAS` y hará consultas automáticas por ventanas a una muestra geográficamente distribuida de hasta 20 estaciones.
+5. Revisa el panel de actividad, trazas, candidatos P/S y eventos preliminares. Exporta el historial JSON.
 
-- Selecciona entre 4 y 6 estaciones con componente vertical Z y horizontal N/E/1/2, procurando una distribución geográfica adecuada.
-- Inicia el monitor. Mantén la pestaña abierta y el equipo activo.
-- Los picks STA/LTA + AIC se deduplican en memoria durante la sesión.
-- La inversión automática es experimental y se marca como preliminar o de calidad insuficiente. No es confirmación de un sismo.
-- El historial y los picks pueden exportarse en JSON desde la interfaz. No existe persistencia de servidor entre reinicios o sesiones.
-- Render Free puede suspender el servicio si no recibe tráfico; la primera consulta puede tardar al despertar. El monitoreo no funciona con la pestaña cerrada ni como proceso 24/7.
+El respaldo FDSN está acotado para reducir consumo: 20 estaciones por ciclo, ventanas de 55 s y un intervalo objetivo de 35 s. Si las respuestas tardan más, los ciclos se espacian para no solaparse.
 
-## Limitaciones científicas actuales
+## Límites y calidad científica
 
-- No calcula ML, mb, Ms ni Mw. La estimación ML requiere simulación Wood-Anderson y calibración/atenuación validada para Chile.
-- No hay conexión SeedLink continua; el monitor consulta ventanas FDSN DataSelect periódicas mientras la sesión del navegador permanece abierta.
-- IASP91 y AK135 son modelos globales, no un modelo regional de corteza/subducción chilena.
-- La inversión es experimental y no sustituye una localización oficial del CSN.
-- La ruta manual `/api/locate` exige picks confirmados. El endpoint de monitorización puede intentar una inversión experimental con picks automáticos no confirmados, pero la etiqueta siempre advierte que requieren revisión.
-- La aplicación no es un sistema de alerta temprana.
+- No calcula ML, mb, Ms ni Mw: no se ha validado una implementación Wood-Anderson ni una calibración/atenuación regional para Chile.
+- IASP91 es un modelo global, no un modelo regional chileno de corteza/subducción.
+- Las detecciones STA/LTA + AIC y las asociaciones son experimentales; el detector puede producir falsos positivos por ruido, eventos culturales o transitorios instrumentales.
+- La localización automática es un candidato preliminar; requiere revisión de fases, geometría, residuales, profundidad e incertidumbre. No sustituye al CSN.
+- No es alerta temprana, no es un catálogo oficial ni un servicio operacional.
+- Si el servidor SeedLink no autoriza clientes externos, solo funcionará la ruta de respaldo FDSN.
+- Render Free puede reiniciar o suspender el servicio si queda inactivo. La conexión WebSocket con keepalive mantiene la sesión activa durante su uso, pero no garantiza operación 24/7 ni evita el límite mensual de 750 horas incluido.
+- El sistema no conserva los datos entre reinicios. El historial se exporta desde el navegador.
 
-## Endpoints principales
+## Endpoints
 
-- `GET /api/health` — estado del backend y conectividad FDSN.
-- `GET /api/stations` — inventario de estaciones/canales.
-- `POST /api/analyze` — descarga y procesamiento de formas de onda.
-- `POST /api/locate` — localización usando picks confirmados.
-- `POST /api/monitor/cycle` — ejecuta un ciclo de monitorización (llamado por el navegador).
-- `POST /api/monitor/locate` — intenta una localización preliminar a partir de picks automáticos no revisados.
+- `GET /api/health` — estado del backend y servicios FDSN.
+- `GET /api/monitor/config` — parámetros efectivos del motor automático.
+- `GET /api/stations` — consulta manual de inventario.
+- `POST /api/analyze` — análisis manual de ventanas MiniSEED.
+- `POST /api/locate` — localización manual con picks confirmados.
+- `WS /ws/monitor` — sesión automática: descubrimiento, SeedLink y respaldo FDSN.
+- `POST /api/monitor/cycle` y `/api/monitor/locate` — endpoints experimentales conservados de v0.4 para compatibilidad.
 
 ## Fuentes
 
-- CSN WebRTTV: https://owl.csn.uchile.cl/webrttv-station/
+- Monitor público SeedLink del CSN: https://eew.csn.uchile.cl/seedlink/
 - FDSN Station: https://eew.csn.uchile.cl/fdsnws/station/1/
 - FDSN DataSelect: https://eew.csn.uchile.cl/fdsnws/dataselect/1/
 - FDSN Availability: https://eew.csn.uchile.cl/fdsnws/availability/1/
-- Metodología de magnitudes CSN: https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/
-
-## Uso de recursos y persistencia
-
-El backend no conserva archivos cargados entre reinicios. Las selecciones, picks y resultados del monitor permanecen en memoria del navegador durante la sesión y se pueden exportar a JSON. La aplicación no requiere base de datos para el flujo de análisis actual.
+- GlobalQuake Station Monitor (referencia conceptual): https://globalquake.net/es/guide/features/station-monitor
+- Documentación de SeedLink: https://fdsn-docs.readthedocs.io/projects/seedlink/en/stable/protocol.html
+- Render WebSockets: https://render.com/docs/websocket
+- Render Free: https://render.com/docs/free

@@ -31,29 +31,56 @@
     <main class="workspace">
       <section class="intro-row">
         <div>
-          <div class="eyebrow">MONITOREO Y ANÁLISIS EXPERIMENTAL <span class="eyebrow-line"></span> V0.4</div>
+          <div class="eyebrow">MONITOREO Y ANÁLISIS EXPERIMENTAL <span class="eyebrow-line"></span> V0.5</div>
           <h1>De la señal al <em>hipocentro.</em></h1>
-          <p class="intro-copy">Monitorea estaciones seleccionadas por ciclos, detecta candidatos de fase y calcula soluciones hipocentrales experimentales cuando existe cobertura suficiente.</p>
+          <p class="intro-copy">Descubre automáticamente estaciones disponibles del CSN, recibe señales en tiempo real cuando SeedLink está accesible y genera candidatos de eventos sin selección manual de estaciones.</p>
         </div>
         <div class="time-chip"><span class="pulse-dot"></span><div><small>RELOJ UTC</small><strong id="utcClock">--:--:--</strong></div></div>
       </section>
 
       <section class="pipeline" aria-label="Flujo de análisis">
-        <div class="pipeline-step active"><b>01</b><span>Estaciones</span></div><div class="pipeline-connector"></div>
-        <div class="pipeline-step"><b>02</b><span>Monitor</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step active"><b>01</b><span>Monitor</span></div><div class="pipeline-connector"></div>
+        <div class="pipeline-step"><b>02</b><span>Estaciones</span></div><div class="pipeline-connector"></div>
         <div class="pipeline-step"><b>03</b><span>Señales</span></div><div class="pipeline-connector"></div>
         <div class="pipeline-step"><b>04</b><span>Fases P / S</span></div><div class="pipeline-connector"></div>
         <div class="pipeline-step"><b>05</b><span>Hipocentro</span></div>
       </section>
 
+      <section class="panel monitor-panel monitor-live-panel">
+            <div class="panel-heading">
+              <div><span class="section-index">01 / MONITOREO AUTOMÁTICO</span><h2>Monitor nacional automático</h2></div>
+              <span id="monitorBadge" class="monitor-badge idle">DETENIDO</span>
+            </div>
+            <p class="panel-help">El sistema descubre estaciones del CSN dentro de Chile y se suscribe automáticamente a sus canales. No necesitas seleccionar estaciones. Mantén esta pestaña abierta durante la sesión.</p>
+            <div class="monitor-mode-line"><span id="monitorModeBadge" class="monitor-mode-badge">SIN ADQUISICIÓN</span><span id="monitorServerLabel">Fuente: CSN · SeedLink / FDSN</span></div>
+            <div class="monitor-buttons">
+              <button id="startMonitorButton" class="button primary"><span class="button-icon">▶</span> Iniciar monitor nacional</button>
+              <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
+            </div>
+            <div id="monitorStatus" class="inline-status" role="status">Listo para descubrir estaciones y conectar la red automáticamente.</div>
+            <div class="monitor-metrics">
+              <div><small>ESTACIONES</small><strong id="monitorStationCount">0</strong></div>
+              <div><small>FASES DETECTADAS</small><strong id="monitorPickCount">0</strong></div>
+              <div><small>EVENTOS PRELIMINARES</small><strong id="monitorEventCount">0</strong></div>
+            </div>
+            <div class="monitor-last-run" id="monitorLastRun">Última recepción: —</div>
+            <div class="monitor-subheading"><span>ACTIVIDAD DE LA RED</span><span id="monitorNetworkSummary">Sin datos</span></div>
+            <div id="monitorStationStatus" class="monitor-station-status"><div class="monitor-empty">Las estaciones descubiertas aparecerán al iniciar el monitor.</div></div>
+            <div class="monitor-subheading"><span>SEÑALES RECIENTES</span><span>Últimos canales recibidos</span></div>
+            <div id="monitorLiveTraces" class="monitor-live-traces"><div class="monitor-empty">Esperando formas de onda…</div></div>
+            <div class="monitor-subheading"><span>EVENTOS DETECTADOS</span><button id="exportMonitorButton" class="button outline small" type="button">Exportar historial ↗</button></div>
+            <div id="monitorEventList" class="monitor-event-list"><div class="monitor-empty">El historial de eventos aparecerá aquí.</div></div>
+            <p class="monitor-disclaimer">Experimental · detecciones y localizaciones preliminares no oficiales. La magnitud no está calibrada. El modo SeedLink es continuo mientras la conexión permanezca activa; el respaldo FDSN consulta ventanas periódicas y no equivale a una transmisión continua.</p>
+          </section>
+
       <div class="main-grid">
         <aside class="control-column">
           <section class="panel query-panel">
             <div class="panel-heading">
-              <div><span class="section-index">01 / INVENTARIO</span><h2>Buscar estaciones</h2></div>
+              <div><span class="section-index">HERRAMIENTAS MANUALES</span><h2>Buscar estaciones</h2></div>
               <span class="mini-icon">⌖</span>
             </div>
-            <p class="panel-help">Consulta el inventario FDSN del CSN según la zona y familia instrumental seleccionadas.</p>
+            <p class="panel-help">Opcional: consulta estaciones específicas para realizar análisis manuales. El monitor nacional funciona sin esta selección.</p>
             <div class="field-grid two">
               <label>Latitud mínima<input id="minLat" type="number" step="0.1" value="-57"></label>
               <label>Latitud máxima<input id="maxLat" type="number" step="0.1" value="-17"></label>
@@ -73,7 +100,7 @@
 
           <section class="panel interval-panel">
             <div class="panel-heading">
-              <div><span class="section-index">02 / VENTANA TEMPORAL</span><h2>Intervalo del evento</h2></div>
+              <div><span class="section-index">ANÁLISIS COMPLEMENTARIO</span><h2>Intervalo del evento</h2></div>
               <span class="mini-icon">◷</span>
             </div>
             <p class="panel-help">Introduce las fechas en UTC. Incluye tiempo previo al evento para caracterizar el ruido de fondo.</p>
@@ -87,39 +114,7 @@
             <div id="analysisStatus" class="inline-status">Selecciona estaciones para habilitar el análisis.</div>
           </section>
 
-          <section class="panel monitor-panel">
-            <div class="panel-heading">
-              <div><span class="section-index">03 / ADQUISICIÓN POR SESIÓN</span><h2>Monitoreo automático</h2></div>
-              <span id="monitorBadge" class="monitor-badge idle">DETENIDO</span>
-            </div>
-            <p class="panel-help">Consulta ventanas cortas de datos FDSN mientras esta página permanece abierta. Para un primer ensayo, selecciona 4–6 estaciones distribuidas geográficamente, con canales verticales y horizontales.</p>
-            <div class="monitor-config">
-              <label>Frecuencia de los ciclos
-                <select id="monitorInterval">
-                  <option value="60">Cada 60 segundos</option>
-                  <option value="90">Cada 90 segundos</option>
-                  <option value="120" selected>Cada 120 segundos</option>
-                </select>
-              </label>
-              <div class="monitor-window-note"><strong>Ventana:</strong> 120 s · <strong>Retardo:</strong> 20 s · <strong>Máximo:</strong> 6 estaciones</div>
-            </div>
-            <div class="monitor-buttons">
-              <button id="startMonitorButton" class="button primary" disabled><span class="button-icon">▶</span> Iniciar monitoreo</button>
-              <button id="stopMonitorButton" class="button outline" disabled>Detener</button>
-            </div>
-            <div id="monitorStatus" class="inline-status" role="status">Busca estaciones y selecciona entre 4 y 6 aptas para habilitar el monitoreo automático.</div>
-            <div class="monitor-metrics">
-              <div><small>CICLOS</small><strong id="monitorCycleCount">0</strong></div>
-              <div><small>PICKS CANDIDATOS</small><strong id="monitorPickCount">0</strong></div>
-              <div><small>INTENTOS</small><strong id="monitorEventCount">0</strong></div>
-            </div>
-            <div class="monitor-last-run" id="monitorLastRun">Última consulta: —</div>
-            <div class="monitor-subheading"><span>ESTADO DE ESTACIONES</span><span id="monitorStationCount">0 con datos</span></div>
-            <div id="monitorStationStatus" class="monitor-station-status">Todavía no hay consultas.</div>
-            <div class="monitor-subheading"><span>EVENTOS / CANDIDATOS</span><button id="exportMonitorButton" class="button outline small" type="button">Exportar historial ↗</button></div>
-            <div id="monitorEventList" class="monitor-event-list"><div class="monitor-empty">El historial de esta sesión aparecerá aquí.</div></div>
-            <p class="monitor-disclaimer">Experimental · amplitudes en cuentas instrumentales · sin magnitud · no es alerta temprana ni servicio oficial. Los resultados se conservan en esta sesión y pueden exportarse.</p>
-          </section>
+
         </aside>
 
         <section class="analysis-column">
@@ -202,7 +197,7 @@
         </section>
       </div>
 
-      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Herramienta experimental de investigación · v0.4 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
+      <footer class="app-footer"><div><strong>SISMOANÁLISIS CHILE</strong><span>Monitor experimental de investigación · v0.5 · No oficial</span></div><div>Datos: <a href="https://eew.csn.uchile.cl/" target="_blank" rel="noopener">Servicios FDSN del CSN</a><span>·</span> Procesamiento: ObsPy</div></footer>
     </main>
   </div>
   <div id="toast" class="toast" role="status"></div>
