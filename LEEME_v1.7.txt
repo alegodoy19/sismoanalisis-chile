@@ -1,0 +1,40 @@
+SISMOANÁLISIS CHILE v1.7 — INSTALACIÓN Y VALIDACIÓN
+==================================================
+
+INSTALACIÓN EN RENDER
+1. Descomprime el ZIP.
+2. Sustituye el contenido del repositorio por los archivos de esta versión,
+   conservando la estructura raíz (app.py, pyocto_engine.py, static/, etc.).
+3. Build Command: pip install -r INFORMACION.txt
+4. Start Command: uvicorn app:app --host 0.0.0.0 --port $PORT
+5. Mantén Python 3.12.8 y espera a que Render complete el despliegue.
+6. Abre /api/diagnostics/engines y confirma pipelineReady=true.
+
+QUÉ CAMBIA EN LA MAGNITUD
+- Cuando PyOcto genera una asociación aceptada, la aplicación intenta publicar
+  un epicentro horizontal preliminar usando exactamente el RMS máximo aceptado
+  por el motor PyOcto.
+- Al publicar esa solución preliminar, la aplicación inicia la primera pasada de
+  magnitud ML inmediatamente, sin esperar a que termine el refinamiento TauP.
+- La profundidad de 10 km continúa fijada provisionalmente cuando no hay fases
+  S suficientes; esto no se presenta como profundidad medida.
+- Si hay epicentro pero faltan trazas o respuestas instrumentales, el resultado
+  termina como datos insuficientes y muestra el diagnóstico de cada estación.
+- Si no se obtiene ninguna ubicación, el candidato termina como
+  CANDIDATA SIN LOCALIZACIÓN. No se calcula magnitud sin coordenadas válidas.
+
+COMPROBACIÓN POST-DESPLIEGUE
+1. Abre la app y activa el monitor.
+2. Abre Detrás del sistema y revisa que haya muestras reales y picks P.
+3. Cuando PyOcto asocie un evento, revisa el estado de localización.
+4. Si hay epicentro preliminar, la tarjeta debe pasar a "Magnitudes en cálculo".
+5. Después debe mostrar ML/Mw/Mww o "Magnitud no disponible · datos insuficientes"
+   con el detalle de trazas, respuestas StationXML y amplitudes por estación.
+6. Si no se consigue epicentro, la tarjeta debe terminar con el motivo de rechazo.
+
+IMPORTANTE
+pipelineReady=true solo confirma que las bibliotecas se pueden importar. No
+confirma recepción de muestras, detección real ni cálculo de magnitud. Esta
+versión corrige el bloqueo lógico y elimina estados pendientes indefinidos, pero
+la magnitud real sigue dependiendo de las señales y respuestas instrumentales
+que lleguen desde el CSN durante el evento.

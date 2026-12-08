@@ -1204,7 +1204,28 @@ function restoreMonitorHistory() {
     const history = JSON.parse(localStorage.getItem(HISTORY_KEY) || "{}");
     state.monitor.events = Array.isArray(history.events) ? history.events.slice(0, 50) : [];
     state.monitor.picks = Array.isArray(history.picks) ? history.picks.slice(0, 300) : [];
+    const now = Date.now();
+    let changed = false;
+    // A persisted network candidate is not an active solve. Expire old markers
+    // instead of showing a stale "magnitude pending" card across browser sessions.
+    for (const event of state.monitor.events) {
+      if (event?.status !== "network_candidate" || event?.solution) continue;
+      const detected = Date.parse(event.detectedAt || event.createdAt || "");
+      if (!Number.isFinite(detected) || now - detected > 10 * 60 * 1000) {
+        event.status = "candidate_expired";
+        event.locationAttempt = {
+          ...(event.locationAttempt || {}), status: "expired", terminal: true,
+          message: "Candidata archivada: no se obtuvo localización dentro de 10 minutos. No se calculó magnitud porque no hay epicentro válido."
+        };
+        event.magnitude = {
+          status: "not_calculated", ML: null, Mw: null, Mww: null, preferred: null,
+          message: "No calculada: la candidata expiró sin una localización epicentral válida."
+        };
+        changed = true;
+      }
+    }
     state.monitor.activeEventId = state.monitor.events[0]?.id || null;
+    if (changed) persistMonitorHistory();
   } catch (_) { state.monitor.events = []; state.monitor.picks = []; }
 }
 function persistMonitorHistory() {
@@ -1704,12 +1725,18 @@ function renderMonitorHistory() {
     const solution = event.solution || {};
     if (event.status === "network_candidate" || !event.solution) {
       const stations = (event.stationLocations || []).map(row => `${row.network}.${row.station}`).join(" · ");
+      const terminal = ["location_failed", "candidate_expired"].includes(event.status)
+        || event.locationAttempt?.terminal === true;
+      const magLine = terminal
+        ? "Magnitud no calculada · localización no resuelta"
+        : (event.magnitude?.status === "processing" ? "Magnitud en cálculo" : "Sin magnitud · esperando epicentro preliminar");
+      const headline = terminal ? "CANDIDATA SIN LOCALIZACIÓN" : "POSIBLE ACTIVIDAD SÍSMICA · EN EVALUACIÓN";
       return `<button type="button" class="monitor-event-card candidate ${index === 0 ? "good" : ""}" data-event-id="${escapeHtml(event.id)}">
-        <span class="monitor-event-top"><strong>POSIBLE ACTIVIDAD SÍSMICA · EN EVALUACIÓN</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></span>
+        <span class="monitor-event-top"><strong>${headline}</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></span>
         <span class="monitor-event-coords">${Number(event.stationCount || 0)} estaciones asociadas</span>
         <span class="monitor-event-meta">${Number(event.pCount || 0)} fases P · ${Number(event.sCount || 0)} fases S · mínimo ${Number(event.minimumStations || state.monitor.minStations)}</span>
-        <span class="monitor-event-magnitude">Magnitud pendiente de localización</span>
-        <span class="monitor-event-meta">${escapeHtml(event.locationAttempt?.message || event.reviewStatus || "Esperando fases adicionales")}</span>
+        <span class="monitor-event-magnitude">${magLine}</span>
+        <span class="monitor-event-meta">${escapeHtml(event.magnitude?.message || event.locationAttempt?.message || event.reviewStatus || "Esperando fases adicionales")}</span>
         <span class="monitor-event-meta">${escapeHtml(stations)} · Ver estaciones en mapa ↗</span>
       </button>`;
     }
@@ -1742,6 +1769,7 @@ function magnitudeSummary(magnitude) {
   if (mw != null) parts.push(`Mw ${Number(mw).toFixed(2)}`);
   if (mww != null) parts.push(`Mww ${Number(mww).toFixed(2)}`);
   if (parts.length) return parts.join(" · ");
+  if (magnitude.status === "not_calculated") return "Magnitud no calculada · falta localización válida";
   return magnitude.status === "processing" ? "Magnitudes en cálculo" : "Magnitud no disponible · datos insuficientes";
 }
 
@@ -1759,14 +1787,16 @@ function renderActiveEventPanel() {
   const magnitude = event.magnitude || {};
   if (event.status === "network_candidate" || !event.solution) {
     panel.classList.add("candidate-active");
+    const locationTerminal = ["location_failed", "candidate_expired"].includes(event.status)
+      || event.locationAttempt?.terminal === true;
     const stationCount = Number(event.stationCount || 0);
     const stationNames = (event.stationLocations || []).map(row => `${row.network}.${row.station}`).join(" · ");
-    $("activeEventStatus").textContent = "POSIBLE ACTIVIDAD SÍSMICA · ASOCIACIÓN P";
+    $("activeEventStatus").textContent = locationTerminal ? "CANDIDATA · LOCALIZACIÓN NO RESUELTA" : "POSIBLE ACTIVIDAD SÍSMICA · ASOCIACIÓN P";
     $("activeEventTime").textContent = fmtTime(event.firstArrival || event.detectedAt);
-    $("activeEventTitle").textContent = "Detección de red en evaluación";
+    $("activeEventTitle").textContent = locationTerminal ? "Candidata sin epicentro calculado" : "Detección de red en evaluación";
     $("activeEventCoordinates").textContent = `${stationCount} estaciones con llegadas compatibles · ${stationNames || event.id}`;
     $("activeEventMagnitude").textContent = "—";
-    $("activeEventMagnitudeType").textContent = "PENDIENTE";
+    $("activeEventMagnitudeType").textContent = locationTerminal ? "NO CALCULADA" : "SIN EPICENTRO";
     $("activeEventDepth").textContent = "—";
     $("activeEventStations").textContent = String(stationCount);
     $("activeEventRms").textContent = "—";
@@ -1779,10 +1809,12 @@ function renderActiveEventPanel() {
     if (diagnosticHost) diagnosticHost.innerHTML = (event.stationLocations || []).map(row =>
       `<div class="active-event-diagnostic-row"><strong>${escapeHtml(row.network)}.${escapeHtml(row.station)}</strong><span>Fases: ${escapeHtml((row.phases || []).join(" / "))}</span><small>${Number(row.latitude).toFixed(3)}°, ${Number(row.longitude).toFixed(3)}°</small></div>`
     ).join("") || "Esperando estaciones asociadas.";
-    const attempt = event.locationAttempt?.message || (Number(event.stationCount || 0) >= 5
+    const attempt = event.magnitude?.message || event.locationAttempt?.message || (Number(event.stationCount || 0) >= 5
       ? "La asociación de red está validada. Se está intentando una solución horizontal preliminar; la profundidad seguirá fijada a 10 km hasta disponer de fases S en tres estaciones independientes."
       : "El sistema está validando la coherencia espacio-temporal de las llegadas P. Todavía no existe una solución sísmica.");
-    $("activeEventMagState").textContent = `${attempt} Esta alerta indica actividad candidata, no un terremoto confirmado.`;
+    $("activeEventMagState").textContent = locationTerminal
+      ? `${attempt} No se asignará una magnitud sin una ubicación epicentral válida.`
+      : `${attempt} Esta alerta indica actividad candidata, no un terremoto confirmado.`;
     $("activeEventCenter").disabled = false;
     $("activeEventCenter").onclick = () => focusMapOnEvent(event.id);
     return;

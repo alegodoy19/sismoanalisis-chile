@@ -2125,39 +2125,65 @@ def _associate_p_arrivals_grid(
 
 
 def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, Any] | None:
-    """Build an explicitly provisional horizontal solution from an associator seed.
+    """Convert an accepted PyOcto association into a fast provisional epicentre.
 
-    The historical helper name is retained for compatibility with old tests;
-    the association may now come from PyOcto rather than the former grid.
-    Depth stays constrained until the TauP inversion validates observed phases.
+    PyOcto has already performed the space-time association. This adapter must
+    not apply a stricter, undocumented residual threshold than PyOcto itself;
+    doing so left valid candidates without a location and prevented magnitude
+    processing from ever starting.
     """
+    if not isinstance(association, dict):
+        return None
+
+    def reject(reason: str):
+        association["preliminarySolutionError"] = reason
+        return None
+
     try:
         picks = list(association.get("picks") or [])
         p_picks = [row for row in picks if str(row.get("phase", "P")).upper() == "P"]
         s_picks = [row for row in picks if str(row.get("phase", "")).upper() == "S"]
-        required = int(association.get("requiredStations", 5) or 5)
+        required = max(5, int(association.get("requiredStations", 5) or 5))
         p_station_keys = {
             (str(row.get("network", "")), str(row.get("station", ""))) for row in p_picks
         }
         p_station_keys.discard(("", ""))
         station_count = int(association.get("stations", len(p_station_keys)) or 0)
-        max_allowed_rms = 6.0 if association.get("engine") == "pyocto" else 3.5
-        if (len(p_station_keys) < max(5, required)
-                or station_count < required
-                or float(association.get("originSpreadRmsSeconds", 999)) > max_allowed_rms):
-            return None
+        rms = float(association.get("originSpreadRmsSeconds", 999.0))
+        if association.get("engine") == "pyocto":
+            max_allowed_rms = float(association.get("maxResidualRmsSeconds", 6.25) or 6.25)
+            max_allowed_rms = min(10.0, max(6.0, max_allowed_rms))
+        else:
+            max_allowed_rms = 3.5
+        if len(p_station_keys) < required or station_count < required:
+            return reject(f"PyOcto entregó {len(p_station_keys)} estaciones P; se requieren {required}.")
+        if not math.isfinite(rms) or rms > max_allowed_rms:
+            return reject(f"RMS de asociación {rms:.2f} s supera el límite {max_allowed_rms:.2f} s.")
+
         latitude = float(association["latitudeSeed"])
         longitude = float(association["longitudeSeed"])
         origin_time = str(association["originTimeSeed"])
+        origin_epoch = parse_utc(origin_time).timestamp()
+        if not (-60.0 <= latitude <= -15.0 and -115.0 <= longitude <= -65.0):
+            return reject(f"Coordenadas semilla fuera del dominio Chile: {latitude:.3f}, {longitude:.3f}.")
+        if not math.isfinite(origin_epoch):
+            return reject("El tiempo de origen semilla no es válido.")
+
         station_geometry = []
         azimuths = []
         seen_stations = set()
         for pick in p_picks:
             key = (str(pick.get("network", "")), str(pick.get("station", "")))
-            if key in seen_stations:
+            if key in seen_stations or key == ("", ""):
+                continue
+            try:
+                slat, slon = float(pick["latitude"]), float(pick["longitude"])
+                elevation = float(pick.get("elevation", 0) or 0)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(slat) and math.isfinite(slon) and -90 <= slat <= 90 and -180 <= slon <= 180):
                 continue
             seen_stations.add(key)
-            slat, slon = float(pick["latitude"]), float(pick["longitude"])
             distance = _haversine_km(latitude, longitude, slat, slon)
             dlon = math.radians(slon - longitude)
             y = math.sin(dlon) * math.cos(math.radians(slat))
@@ -2168,24 +2194,26 @@ def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, 
             station_geometry.append({
                 "network": key[0], "station": key[1],
                 "distanceKm": round(distance, 1), "azimuthDeg": round(azimuth, 1),
-                "elevationM": round(float(pick.get("elevation", 0) or 0), 1),
+                "elevationM": round(elevation, 1),
             })
+        if len(seen_stations) < required:
+            return reject(f"Solo {len(seen_stations)} estaciones tienen coordenadas utilizables; se requieren {required}.")
+
         azimuths.sort()
         circular = azimuths + ([azimuths[0] + 360.0] if azimuths else [])
         gap = max((circular[i + 1] - circular[i] for i in range(len(circular) - 1)), default=360.0)
-        rms = float(association["originSpreadRmsSeconds"])
         is_pyocto = association.get("engine") == "pyocto"
-        method = str(association.get("method") or ("PyOcto" if is_pyocto else "malla P-only"))
+        method = str(association.get("method") or ("PyOcto" if is_pyocto else "asociación P"))
         return {
-            "latitude": round(latitude, 3), "longitude": round(longitude, 3),
+            "latitude": round(latitude, 4), "longitude": round(longitude, 4),
             "depthKm": 10.0, "depthConstrained": True, "depthConstraintKm": 10.0,
-            "depthConstraintReason": "Profundidad provisional fijada a 10 km hasta que TauP valide la inversión; no es una profundidad medida.",
-            "originTime": origin_time, "rmsSeconds": round(rms, 3),
-            "azimuthalGapDeg": round(gap, 1),
-            "quality": "Epicentro horizontal preliminar PyOcto · requiere refinamiento TauP" if is_pyocto else "Solución horizontal preliminar P-only · velocidad cortical promedio · baja confianza",
-            "lowConfidence": True, "model": "PyOcto regional 0D (semilla)" if is_pyocto else "malla P-only",
+            "depthConstraintReason": "Profundidad provisional fijada a 10 km; no es una profundidad medida. Se requiere inversión con modelo regional y fases S observadas.",
+            "originTime": datetime.fromtimestamp(origin_epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "rmsSeconds": round(rms, 3), "azimuthalGapDeg": round(gap, 1),
+            "quality": "Epicentro horizontal preliminar PyOcto · pendiente de refinamiento TauP" if is_pyocto else "Solución horizontal preliminar P-only · baja confianza",
+            "lowConfidence": True, "model": "PyOcto regional 0D (semilla)" if is_pyocto else "asociación P",
             "travelTimeEngine": method,
-            "usedPicks": len(p_picks) + len(s_picks), "usedStations": len(p_station_keys),
+            "usedPicks": len(p_picks) + len(s_picks), "usedStations": len(seen_stations),
             "picksP": len(p_picks), "picksS": len(s_picks),
             "stationGeometry": station_geometry, "conditionNumber": None,
             "depthAtSearchBoundary": False, "uncertainty": {
@@ -2194,10 +2222,10 @@ def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, 
             },
             "residuals": [], "converged": True,
             "message": "Asociación preliminar de red aceptada; no equivale a una solución hipocentral oficial.",
-            "warning": "Epicentro preliminar. La profundidad de 10 km está fijada provisionalmente y requiere refinamiento TauP; no es una medición.",
+            "warning": "Epicentro preliminar. Profundidad fijada provisionalmente a 10 km y magnitud experimental hasta calibración regional.",
         }
-    except Exception:
-        return None
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return reject(f"No se pudo construir el epicentro preliminar: {type(exc).__name__}: {str(exc)[:160]}")
 
 
 class _AutoNetworkAssociator:
@@ -2332,7 +2360,7 @@ class _AutoNetworkAssociator:
             "solution": None,
             "associationMethod": (association or {}).get("method", "malla de tiempos de origen P") if self.min_stations >= 5 else "compatibilidad temporal/espacial de baja estación",
             "locationAttempt": {
-                "status": "validando_origen",
+                "status": "semilla_rechazada" if (association or {}).get("preliminarySolutionError") else "validando_origen",
                 "stations": len(station_rows),
                 "pCount": len({(p["network"], p["station"]) for p in p_rows}),
                 "sCount": len([p for p in observed_cluster if p.get("phase") == "S"]),
@@ -2347,16 +2375,19 @@ class _AutoNetworkAssociator:
                         if len({(p['network'], p['station']) for p in observed_cluster if p.get('phase') == 'S'}) >= 3
                         else "Calculando epicentro preliminar; profundidad fijada a 10 km porque faltan fases S en tres estaciones independientes."
                     )
-                ) if association else "La red detectó actividad compatible. Iniciando evaluación de localización."
+                ) if association and not association.get("preliminarySolutionError") else (
+                    f"PyOcto asoció las fases, pero no se pudo publicar el epicentro preliminar: {association.get('preliminarySolutionError')}. Se intentará la inversión TauP con los picks asociados."
+                    if association else "La red detectó actividad compatible. Iniciando evaluación de localización."
+                )
             },
-            "magnitude": {"status": "awaiting_location", "ML": None, "Mw": None, "Mww": None,
-                          "preferred": None, "message": "Esperando una solución de localización para iniciar los cálculos de magnitud."},
+            "magnitude": {"status": "not_calculated", "ML": None, "Mw": None, "Mww": None,
+                          "preferred": None, "message": "No calculada: todavía no existe un epicentro válido. El cálculo comenzará automáticamente al obtener una solución preliminar."},
             "reviewStatus": "Posible actividad sísmica · hipótesis P coherente en evaluación; todavía no es un terremoto confirmado.",
         }
         with self._lock:
             match_index = None
             for index, old in enumerate(self.events):
-                if old.get("status") != "network_candidate":
+                if old.get("status") not in {"network_candidate", "location_failed"}:
                     continue
                 old_stations = {(x.get("network"), x.get("station")) for x in old.get("stationLocations", [])}
                 try:
@@ -2380,6 +2411,56 @@ class _AutoNetworkAssociator:
                 self.events.append(candidate)
                 self.events = self.events[-50:]
         self.emit({"type": "candidate", "candidate": candidate})
+        return candidate["id"]
+
+    def _update_unlocated_candidate(self, selected: list[dict[str, Any]], diagnostic: dict[str, Any], terminal: bool = True):
+        """Update the matching no-location candidate; never leave it pending forever."""
+        selected_ids = {(str(row.get("network", "")), str(row.get("station", ""))) for row in selected}
+        selected_ids.discard(("", ""))
+        p_times = [parse_utc(row["time"]).timestamp() for row in selected
+                   if str(row.get("phase", "P")).upper() == "P" and row.get("time")]
+        selected_first = min(p_times) if p_times else None
+        updated = None
+        with self._lock:
+            best_index, best_score = None, 0
+            for index, candidate in enumerate(self.events):
+                if candidate.get("status") not in {"network_candidate", "location_failed"}:
+                    continue
+                candidate_ids = {(str(row.get("network", "")), str(row.get("station", "")))
+                                 for row in candidate.get("stationLocations", [])}
+                overlap = len(candidate_ids & selected_ids)
+                if overlap < min(2, max(1, len(selected_ids))):
+                    continue
+                if selected_first is not None:
+                    try:
+                        candidate_first = parse_utc(candidate.get("firstArrival")).timestamp()
+                        if abs(candidate_first - selected_first) > 120.0:
+                            continue
+                    except Exception:
+                        pass
+                if overlap > best_score:
+                    best_index, best_score = index, overlap
+            if best_index is not None:
+                candidate = self.events[best_index]
+                now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                state = "location_failed" if terminal else "network_candidate"
+                attempt = {**diagnostic, "terminal": bool(terminal), "updatedAt": now_iso}
+                candidate["status"] = state
+                candidate["locationAttempt"] = attempt
+                candidate["magnitude"] = {
+                    "status": "not_calculated", "ML": None, "Mw": None, "Mww": None,
+                    "preferred": None,
+                    "message": ("No calculada: no se obtuvo una localización epicentral válida. "
+                                "La aplicación no asigna una magnitud sin coordenadas y distancias de estación."),
+                }
+                candidate["reviewStatus"] = (
+                    "Candidata sin localización. No se calculó magnitud porque faltan coordenadas epicentrales válidas. "
+                    + str(diagnostic.get("message", "Revisar diagnóstico de localización."))
+                )
+                updated = json.loads(json.dumps(candidate))
+        if updated:
+            self.emit({"type": "candidate", "candidate": updated})
+        return updated
 
     def add(self, pick: dict[str, Any]):
         with self._lock:
@@ -2464,10 +2545,10 @@ class _AutoNetworkAssociator:
                 "message": "Epicentro horizontal preliminar obtenido por asociación de red. Refinamiento TauP en segundo plano; profundidad fijada provisionalmente a 10 km, no medida.",
             },
             "magnitude": {
-                "status": "awaiting_refinement", "threshold": self.magnitude_switch_threshold,
-                "branch": "pendiente", "ML": None, "Mw": None, "Mww": None,
+                "status": "processing", "threshold": self.magnitude_switch_threshold,
+                "branch": "ML preliminar en evaluación", "ML": None, "Mw": None, "Mww": None,
                 "preferred": None,
-                "message": "Epicentro preliminar disponible. La magnitud se calculará después de validar la localización y las amplitudes instrumentales.",
+                "message": "Epicentro horizontal preliminar disponible. Se inicia ahora ML con amplitudes Wood–Anderson y respuestas instrumentales; profundidad fijada provisionalmente a 10 km.",
             },
             "reviewStatus": "Hipótesis automática preliminar de baja confianza. Profundidad fijada provisionalmente a 10 km; requiere refinamiento y revisión.",
             "magnitudeEligibility": "preliminary_fixed_depth",
@@ -2520,6 +2601,13 @@ class _AutoNetworkAssociator:
                 self.emit({"type": "magnitude", "eventId": chosen_id,
                            "magnitude": {"status": "error", "ML": None, "Mw": None, "Mww": None,
                                          "preferred": None, "message": f"No se pudo iniciar el cálculo preliminar de magnitud: {str(exc)[:140]}"}})
+        elif start_magnitude:
+            missing_worker = {
+                "status": "not_calculated", "ML": None, "Mw": None, "Mww": None,
+                "preferred": None, "message": "No calculada: el trabajador de magnitud no está configurado en esta sesión.",
+            }
+            event["magnitude"] = missing_worker
+            self.emit({"type": "magnitude", "eventId": chosen_id, "magnitude": missing_worker})
         return chosen_id
 
     def _update_preliminary_location_status(self, event_id: str | None, diagnostic: dict[str, Any]):
@@ -2532,7 +2620,7 @@ class _AutoNetworkAssociator:
                     current_status = event.get("locationRefinement", {}).get("status")
                     if current_status in {"completed", "fixed_depth", "preliminary"}:
                         return
-                    status = "grid_only" if diagnostic.get("status") in {"sin_solucion", "debil"} else "running"
+                    status = "grid_only" if diagnostic.get("status") in {"sin_solucion", "debil", "localization_exception"} else "running"
                     event["locationRefinement"] = {
                         "status": status,
                         "message": diagnostic.get("message", "El refinamiento no produjo una solución adicional; se conserva la localización preliminar de la asociación."),
@@ -2709,12 +2797,17 @@ class _AutoNetworkAssociator:
             "rawStations": int((p_association or {}).get("eligibleStations", len(station_rows))),
             "pCount": p_count, "sCount": s_count, "sStationCount": s_station_count,
             "message": (
-                f"Iniciando localización horizontal preliminar con {p_count} fases P. La profundidad queda fijada a 10 km; "
-                "se requieren fases S observadas en al menos tres estaciones independientes para estimarla."
-                if s_station_count < 3 else
-                f"Iniciando inversión con {p_count} fases P y {s_count} fases S en {s_station_count} estaciones; "
-                "se intentará estimar también la profundidad."
+                (f"La asociación PyOcto es válida, pero no se pudo publicar la semilla preliminar: {p_association.get('preliminarySolutionError')}. "
+                 if p_association and p_association.get("preliminarySolutionError") else "")
+                + (
+                    f"Iniciando localización horizontal preliminar con {p_count} fases P. La profundidad queda fijada a 10 km; "
+                    "se requieren fases S observadas en al menos tres estaciones independientes para estimarla."
+                    if s_station_count < 3 else
+                    f"Iniciando inversión con {p_count} fases P y {s_count} fases S en {s_station_count} estaciones; "
+                    "se intentará estimar también la profundidad."
+                )
             ),
+            "preliminarySeedError": (p_association or {}).get("preliminarySolutionError"),
         }
         selected_ids = {(p["network"], p["station"]) for p in selected}
         with self._lock:
@@ -2751,30 +2844,24 @@ class _AutoNetworkAssociator:
             except Exception as exc:
                 detail = getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__
                 solution = None
-                if p_association and p_association.get("stations", 0) >= self.min_stations and p_association.get("originSpreadRmsSeconds", 999) <= (6.0 if p_association.get("engine") == "pyocto" else 3.5):
+                if p_association and p_association.get("stations", 0) >= self.min_stations and p_association.get("originSpreadRmsSeconds", 999) <= float(p_association.get("maxResidualRmsSeconds", 6.25) if p_association.get("engine") == "pyocto" else 3.5):
                     solution = _solution_from_p_grid_association(p_association)
                 if solution is None:
                     diagnostic = {
                         "status": "sin_solucion",
-                        "message": f"Refinamiento TauP no disponible: {str(detail)[:150]}. Se conserva la ubicación preliminar de baja confianza generada por el asociador.",
+                        "message": (f"TauP no obtuvo una solución: {str(detail)[:150]}. "
+                                    + ("Se conserva el epicentro preliminar ya publicado; la magnitud continúa con datos de amplitud disponibles."
+                                       if preliminary_event_id else
+                                       "No se pudo construir un epicentro preliminar desde la asociación; no se calculará magnitud sin una ubicación válida.")),
                         "stations": station_count,
                         "picks": len(selected),
+                        "seedError": (p_association or {}).get("preliminarySolutionError"),
                     }
                     self.emit({"type": "association", **diagnostic})
                     self._update_preliminary_location_status(preliminary_event_id, diagnostic)
                     if preliminary_event_id:
                         return
-                    # Compatibility path for sessions that did not produce a P-grid solution.
-                    selected_ids = {(p["network"], p["station"]) for p in selected}
-                    with self._lock:
-                        for candidate in self.events:
-                            if candidate.get("status") != "network_candidate":
-                                continue
-                            candidate_ids = {(x.get("network"), x.get("station")) for x in candidate.get("stationLocations", [])}
-                            if len(candidate_ids & selected_ids) >= min(self.min_stations, 2):
-                                candidate["locationAttempt"] = diagnostic
-                                self.emit({"type": "candidate", "candidate": candidate})
-                                break
+                    self._update_unlocated_candidate(selected, diagnostic, terminal=True)
                     return
             condition = solution.get("conditionNumber")
             fixed_depth_preliminary = bool(solution.get("depthConstrained"))
@@ -2805,7 +2892,7 @@ class _AutoNetworkAssociator:
             )
             if (not accepted and p_association
                     and p_association.get("stations", 0) >= self.min_stations
-                    and p_association.get("originSpreadRmsSeconds", 999) <= (6.0 if p_association.get("engine") == "pyocto" else 3.5)):
+                    and p_association.get("originSpreadRmsSeconds", 999) <= float(p_association.get("maxResidualRmsSeconds", 6.25) if p_association.get("engine") == "pyocto" else 3.5)):
                 grid_solution = _solution_from_p_grid_association(p_association)
                 if grid_solution and self.min_stations <= grid_solution.get("usedStations", 0) <= self.max_stations:
                     solution = grid_solution
@@ -2835,16 +2922,7 @@ class _AutoNetworkAssociator:
                 self._update_preliminary_location_status(preliminary_event_id, diagnostic)
                 if preliminary_event_id:
                     return
-                selected_ids = {(p["network"], p["station"]) for p in selected}
-                with self._lock:
-                    for candidate in self.events:
-                        if candidate.get("status") != "network_candidate":
-                            continue
-                        candidate_ids = {(x.get("network"), x.get("station")) for x in candidate.get("stationLocations", [])}
-                        if len(candidate_ids & selected_ids) >= min(self.min_stations, 2):
-                            candidate["locationAttempt"] = diagnostic
-                            self.emit({"type": "candidate", "candidate": candidate})
-                            break
+                self._update_unlocated_candidate(selected, diagnostic, terminal=True)
                 return
             origin = solution["originTime"]
             lat = float(solution["latitude"])
@@ -2957,6 +3035,20 @@ class _AutoNetworkAssociator:
                     self.emit({"type": "magnitude", "eventId": detected_event["id"],
                                "magnitude": {"status": "error", "ML": None, "Mw": None, "Mww": None,
                                              "preferred": None, "message": f"No se pudo iniciar el cálculo de magnitud: {str(exc)[:160]}"}})
+            else:
+                self.emit({"type": "magnitude", "eventId": detected_event["id"],
+                           "magnitude": {"status": "not_calculated", "ML": None, "Mw": None, "Mww": None,
+                                         "preferred": None, "message": "No calculada: el trabajador de magnitud no está configurado en esta sesión."}})
+        except Exception as exc:
+            diagnostic = {
+                "status": "localization_exception",
+                "message": f"El proceso de localización terminó con un error no controlado: {type(exc).__name__}: {str(exc)[:180]}",
+                "stations": station_count, "picks": len(selected),
+            }
+            self.emit({"type": "association", **diagnostic})
+            self._update_preliminary_location_status(preliminary_event_id, diagnostic)
+            if not preliminary_event_id:
+                self._update_unlocated_candidate(selected, diagnostic, terminal=True)
         finally:
             self._solve_lock.release()
 

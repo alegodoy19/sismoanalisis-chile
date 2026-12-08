@@ -1,0 +1,48 @@
+SISMOANÁLISIS CHILE v1.7 — DESBLOQUEO DE LOCALIZACIÓN Y MAGNITUD
+===============================================================
+
+CORRECCIONES PRINCIPALES
+1. Se alineó el umbral RMS del adaptador de epicentro preliminar con el umbral
+   exacto informado por PyOcto. La versión anterior aceptaba asociaciones de
+   hasta 6,25 s en PyOcto, pero el adaptador volvía a rechazarlas por encima de
+   6,0 s; el candidato quedaba sin solución y la magnitud nunca comenzaba.
+2. El adaptador ahora valida coordenadas, tiempo de origen, cobertura y
+   residuales, y registra la causa concreta cuando no puede crear la solución.
+   Ya no oculta todos los fallos devolviendo None sin diagnóstico.
+3. El epicentro horizontal preliminar dispara inmediatamente el trabajo de
+   magnitud. El refinamiento TauP continúa, pero no bloquea la primera pasada ML.
+4. Si TauP no converge y no existe epicentro semilla válido, el candidato pasa a
+   estado terminal location_failed con el motivo. No permanece eternamente como
+   network_candidate.
+5. Se añadió un manejo exterior de excepciones del hilo de localización para
+   que errores inesperados también actualicen el candidato y liberen el bloqueo.
+6. Los candidatos antiguos almacenados en el navegador expiran tras 10 minutos.
+   Se conservan en el historial como candidate_expired, sin mostrar una magnitud
+   perpetuamente pendiente.
+7. La interfaz diferencia entre: cálculo de magnitud en curso, magnitud no
+   calculada por falta de epicentro, y localización que falló con diagnóstico.
+8. Se agregó el campo maxResidualRmsSeconds a la salida del adaptador PyOcto para
+   que el consumidor utilice el mismo criterio que el asociador.
+
+VALIDACIÓN LOCAL
+- 91 pruebas automatizadas aprobadas.
+- Compilación Python de app.py y pyocto_engine.py.
+- Validación sintáctica JavaScript con node --check.
+- Prueba de regresión con asociación PyOcto de RMS 6,2 s y límite 6,25 s.
+- Prueba de que un epicentro preliminar inicia inmediatamente el callback de
+  magnitud sin esperar a la inversión TauP.
+- Pruebas de que errores del localizador terminan en un estado visible y no en
+  un candidato pendiente indefinido.
+
+LIMITACIONES IMPORTANTES
+- Las pruebas se ejecutaron en entorno local con datos sintéticos y dobles de
+  componentes donde corresponde. No equivalen a una prueba de un terremoto real.
+- No se verificó el comportamiento en la instancia Render del usuario ni una
+  descarga MiniSEED real durante esta construcción.
+- ML requiere, además de una ubicación, muestras de onda disponibles en el
+  búfer, StationXML con respuestas instrumentales válidas y al menos dos
+  amplitudes horizontales Wood-Anderson utilizables. Si faltan, la app debe
+  indicar datos insuficientes, no inventar una magnitud.
+- La fórmula de ML aún requiere calibración regional chilena; los resultados
+  deben interpretarse como experimentales/preliminares, no como magnitudes
+  oficiales del CSN.

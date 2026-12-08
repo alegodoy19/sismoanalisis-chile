@@ -446,8 +446,10 @@ class PredictedSMagnitudeWindowTests(unittest.TestCase):
         with patch("app.locate_solution", return_value=bad_solution):
             associator._solve_cluster([p1, p2, s1], 2)
         self.assertEqual(len(associator.events), 1)
-        self.assertEqual(associator.events[0]["status"], "network_candidate")
+        self.assertEqual(associator.events[0]["status"], "location_failed")
         self.assertIn("locationAttempt", associator.events[0])
+        self.assertTrue(associator.events[0]["locationAttempt"]["terminal"])
+        self.assertEqual(associator.events[0]["magnitude"]["status"], "not_calculated")
 
     def test_candidate_remains_visible_when_locator_throws(self):
         from unittest.mock import patch
@@ -464,8 +466,9 @@ class PredictedSMagnitudeWindowTests(unittest.TestCase):
         with patch("app.locate_solution", side_effect=RuntimeError("No se encontraron fases teoricas compatibles")):
             associator._solve_cluster([p1, p2, s1], 2)
         self.assertEqual(len(associator.events), 1)
-        self.assertEqual(associator.events[0]["status"], "network_candidate")
+        self.assertEqual(associator.events[0]["status"], "location_failed")
         self.assertIn("locationAttempt", associator.events[0])
+        self.assertTrue(associator.events[0]["locationAttempt"]["terminal"])
         self.assertIn("fases teoricas", associator.events[0]["locationAttempt"]["message"])
 
 

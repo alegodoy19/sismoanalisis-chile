@@ -371,6 +371,9 @@ def associate_with_pyocto(
                     "depthSeed": round(depth, 2) if math.isfinite(depth) else 10.0,
                     "velocityKmS": p_velocity,
                     "originSpreadRmsSeconds": round(residual_rms, 3),
+                    # Share the exact acceptance threshold with the application
+                    # that converts this seed into a preliminary event.
+                    "maxResidualRmsSeconds": round(max(6.0, pick_match_tolerance * 1.25), 3),
                     "originSpreadMadSeconds": round(float((residuals - residuals.median()).abs().median()), 3),
                     "stations": int(p_unique),
                     "eligibleStations": local_eligible,
