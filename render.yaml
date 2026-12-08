@@ -23,6 +23,6 @@ services:
       - key: FDSN_POLL_INTERVAL
         value: "60"
       - key: FDSN_WINDOW_SECONDS
-        value: "70"
+        value: "90"
       - key: FDSN_DATA_DELAY_SECONDS
         value: "18"

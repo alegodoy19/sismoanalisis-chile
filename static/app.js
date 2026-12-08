@@ -8,16 +8,16 @@ const DEFAULT_SETTINGS = {
   maxSeedLinkStations: 64,
   maxFdsnStations: 48,
   fdsnPollIntervalSeconds: 60,
-  fdsnWindowSeconds: 70,
+  fdsnWindowSeconds: 90,
   fdsnDelaySeconds: 18,
   filterLowHz: 0.5,
   filterHighHz: 10,
   staSeconds: 0.5,
   ltaSeconds: 8,
-  triggerOn: 3.5,
-  triggerOff: 1.4,
-  minimumCandidateRatio: 4,
-  associationWindowSeconds: 180,
+  triggerOn: 2.8,
+  triggerOff: 1.1,
+  minimumCandidateRatio: 2.8,
+  associationWindowSeconds: 600,
   maximumRmsSeconds: 2.5,
   maximumAzimuthalGapDegrees: 270,
   minStations: 2,
@@ -38,6 +38,28 @@ function loadSettings() {
     merged.maxFdsnStations = 48;
     merged.minStations = Number(merged.minStations);
     if (!Number.isInteger(merged.minStations) || merged.minStations < 2 || merged.minStations > 20) merged.minStations = DEFAULT_SETTINGS.minStations;
+    // Migrate untouched legacy detector defaults to the more responsive, network-screened settings.
+    if (Number(raw.triggerOn) === 3.5 && Number(raw.triggerOff) === 1.4 && Number(raw.minimumCandidateRatio) === 4) {
+      merged.triggerOn = DEFAULT_SETTINGS.triggerOn;
+      merged.triggerOff = DEFAULT_SETTINGS.triggerOff;
+      merged.minimumCandidateRatio = DEFAULT_SETTINGS.minimumCandidateRatio;
+    }
+    // One-time sensitivity migration for preferences saved by the earlier
+    // default detector; network spatial/temporal association remains the
+    // false-positive control, so a single noisy channel cannot create an event.
+    if (raw.detectorSensitivityMigrated !== true && Number(raw.triggerOn) === 3.0 && Number(raw.triggerOff) === 1.2 && Number(raw.minimumCandidateRatio) === 3.2) {
+      merged.triggerOn = DEFAULT_SETTINGS.triggerOn;
+      merged.triggerOff = DEFAULT_SETTINGS.triggerOff;
+      merged.minimumCandidateRatio = DEFAULT_SETTINGS.minimumCandidateRatio;
+    }
+    merged.detectorSensitivityMigrated = true;
+    // A country-wide network needs a longer P-arrival association window:
+    // first arrivals can differ by several minutes between northern and
+    // southern Chile. Preserve explicit custom values.
+    if (raw.associationWindowMigrated !== true && Number(raw.associationWindowSeconds) === 180) {
+      merged.associationWindowSeconds = DEFAULT_SETTINGS.associationWindowSeconds;
+    }
+    merged.associationWindowMigrated = true;
     // One-time migration: the old default of four stations was a hard barrier
     // that prevented useful preliminary solutions. Start those existing users
     // at two stations; any later explicit choice of 3+ is preserved.
@@ -79,6 +101,7 @@ const state = {
     picks: [],
     events: [],
     activeEventId: null,
+    lastStationTrigger: null,
     traces: new Map(),
     cycles: 0,
     lastReceived: null,
@@ -717,6 +740,17 @@ function renderMap(forceFit = false) {
   const events = state.monitor.events || [];
   events.forEach((event, index) => {
     const sol = event.solution || {};
+    if (event.status === "network_candidate" || !event.solution) {
+      (event.stationLocations || []).forEach(station => {
+        const stationLat = Number(station.latitude), stationLon = Number(station.longitude);
+        if (!Number.isFinite(stationLat) || !Number.isFinite(stationLon)) return;
+        L.circleMarker([stationLat, stationLon], {
+          radius: 12, color: "#fff2d3", weight: 2, fillColor: "#e7a94f", fillOpacity: 0.26,
+        }).bindPopup(`<strong>Posible actividad · ${escapeHtml(station.network)}.${escapeHtml(station.station)}</strong><br>Fases asociadas: ${escapeHtml((station.phases || []).join(" / "))}<br>El epicentro aún no ha sido calculado.`).addTo(state.solutionLayer);
+        bounds.push([stationLat, stationLon]);
+      });
+      return;
+    }
     const lat = Number(sol.latitude), lon = Number(sol.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
     const ageMs = Math.max(0, now - new Date(event.detectedAt || Date.now()).getTime());
@@ -759,6 +793,13 @@ function focusMapOnEvent(eventId) {
   const lat = Number(sol.latitude), lon = Number(sol.longitude);
   if (Number.isFinite(lat) && Number.isFinite(lon)) {
     state.map.flyTo([lat, lon], 6, { duration: 0.85 });
+    renderMap();
+    return;
+  }
+  const locations = (event.stationLocations || []).map(row => [Number(row.latitude), Number(row.longitude)])
+    .filter(point => point.every(Number.isFinite));
+  if (locations.length) {
+    state.map.fitBounds(locations, { padding: [80, 80], maxZoom: 6 });
     renderMap();
   }
 }
@@ -878,7 +919,7 @@ function validateClientSettings(cfg) {
   if (cfg.triggerOn < 2 || cfg.triggerOn > 10 || cfg.triggerOff < 1 || cfg.triggerOff > 4 || cfg.triggerOff >= cfg.triggerOn) throw new Error("Los umbrales STA/LTA no son válidos.");
   if (cfg.minimumCandidateRatio < 2.5 || cfg.minimumCandidateRatio > 10) throw new Error("La relación STA/LTA mínima debe estar entre 2,5 y 10.");
   if (cfg.minStations < 2 || cfg.minStations > 20) throw new Error("El mínimo de estaciones debe estar entre 2 y 20.");
-  if (cfg.associationWindowSeconds < 90 || cfg.associationWindowSeconds > 210 || cfg.maximumRmsSeconds < 0.8 || cfg.maximumRmsSeconds > 4 || cfg.maximumAzimuthalGapDegrees < 120 || cfg.maximumAzimuthalGapDegrees > 300) throw new Error("Los límites de calidad de localización están fuera de rango.");
+  if (cfg.associationWindowSeconds < 120 || cfg.associationWindowSeconds > 720 || cfg.maximumRmsSeconds < 0.8 || cfg.maximumRmsSeconds > 4 || cfg.maximumAzimuthalGapDegrees < 120 || cfg.maximumAzimuthalGapDegrees > 300) throw new Error("La ventana de asociación debe estar entre 120 y 720 s; revisa también los límites de calidad.");
   if (cfg.minimumCandidateRatio < 2.5 || cfg.minimumCandidateRatio > 10 || cfg.notificationMinMagnitude < 2 || cfg.notificationMinMagnitude > 9.5 || cfg.magnitudeSwitchThreshold < 3.5 || cfg.magnitudeSwitchThreshold > 6.5) throw new Error("Los umbrales de detección y magnitud están fuera de rango.");
   return cfg;
 }
@@ -1153,6 +1194,23 @@ function handleMonitorMessage(message) {
     setStatus("monitorStatus", `Descubrimiento completado: ${state.monitor.stations.length} estaciones aptas para adquisición en la región de Chile.`, "success");
     return;
   }
+  if (type === "telemetry") {
+    state.monitor.telemetry = message;
+    const active = Number(message.activeStations || 0);
+    const traces = Number(message.tracePackets || 0);
+    const detections = Number(message.detectedPicks || 0);
+    const candidates = Number(message.networkCandidates || 0);
+    const inventoryCount = state.monitor.stations.length;
+    $("monitorNetworkSummary").textContent = `${inventoryCount} estaciones inventariadas · ${active} recibiendo datos · ${traces.toLocaleString("es-CL")} trazas procesadas · ${detections} detecciones de fase · ${candidates} asociaciones activas`;
+    if (message.lastDataUTC) $("monitorLastRun").textContent = new Date(message.lastDataUTC).toISOString().slice(11, 19);
+    const hasCandidateOrEvent = state.monitor.events.length > 0;
+    if (!hasCandidateOrEvent && !state.monitor.picks.length) {
+      setStatus("monitorStatus", `Recepción verificada: ${active} estaciones con datos y ${traces.toLocaleString("es-CL")} trazas procesadas. Detector activo; todavía sin fases candidatas asociadas.`, "success");
+    } else if (!hasCandidateOrEvent && state.monitor.picks.length) {
+      setStatus("monitorStatus", `${detections} detecciones de fase registradas. Se está esperando coincidencia temporal y espacial en al menos ${state.monitor.minStations} estaciones.`, "success");
+    }
+    return;
+  }
   if (type === "trace") {
     const id = `${message.network}.${message.station}`;
     state.monitor.traces.set(id, message);
@@ -1174,12 +1232,38 @@ function handleMonitorMessage(message) {
     if (!pick) return;
     const when = new Date(pick.time).getTime();
     const duplicate = state.monitor.picks.some((old) => old.network === pick.network && old.station === pick.station && old.phase === pick.phase && Math.abs(new Date(old.time).getTime() - when) <= 5000);
-    if (!duplicate) state.monitor.picks.unshift({ ...pick, confirmed: false });
+    if (!duplicate) state.monitor.picks.unshift({ ...pick, confirmed: false, receivedAt: new Date().toISOString() });
     state.monitor.picks = state.monitor.picks.slice(0, 300);
+    if (!duplicate) {
+      state.monitor.lastStationTrigger = { ...pick, receivedAt: new Date().toISOString() };
+      if (!state.monitor.events.length) renderMonitorHistory();
+      renderActiveEventPanel();
+    }
     persistMonitorHistory();
     updateMonitorMetrics();
-    setStatus("monitorStatus", `Candidato ${pick.phase} en ${pick.network}.${pick.station} · ${fmtTime(pick.time)}. Esperando asociación con otras estaciones.`, "success");
+    setStatus("monitorStatus", `Detección ${pick.phase} en ${pick.network}.${pick.station} · ${fmtTime(pick.time)}. Evaluando coherencia con otras estaciones.`, "success");
     renderMonitorStationStatus();
+    renderMap();
+    return;
+  }
+  if (type === "candidate") {
+    const candidate = message.candidate;
+    if (!candidate?.id) return;
+    const existingIndex = state.monitor.events.findIndex(row => row.id === candidate.id);
+    const isNewCandidate = existingIndex < 0;
+    if (existingIndex >= 0) state.monitor.events[existingIndex] = candidate;
+    else state.monitor.events.unshift(candidate);
+    state.monitor.events = state.monitor.events.slice(0, 50);
+    state.monitor.activeEventId = candidate.id;
+    persistMonitorHistory();
+    renderMonitorHistory();
+    renderActiveEventPanel();
+    updateMonitorMetrics();
+    renderMap();
+    const count = Number(candidate.stationCount || 0);
+    const pCount = Number(candidate.pCount || count);
+    setStatus("monitorStatus", `POSIBLE ACTIVIDAD SÍSMICA: ${count} estaciones con fase P compatible. Esperando más fases para localizar.`, "success");
+    if (isNewCandidate) toast(`Posible sismo: detecciones compatibles en ${count} estaciones.`);
     return;
   }
   if (type === "event") {
@@ -1356,11 +1440,32 @@ function renderMonitorTraces() {
 function renderMonitorHistory() {
   const host = $("monitorEventList");
   if (!state.monitor.events.length) {
-    host.innerHTML = '<div class="monitor-empty">Aún no hay soluciones preliminares. Las detecciones individuales no se mostrarán como terremotos sin asociación de varias estaciones.</div>';
+    const trigger = state.monitor.lastStationTrigger;
+    const triggerAge = trigger?.receivedAt ? Date.now() - new Date(trigger.receivedAt).getTime() : Infinity;
+    const triggerCard = trigger && triggerAge <= 180000 ? `<article class="monitor-event-card station-trigger">
+      <span class="monitor-event-top"><strong>SEÑAL DETECTADA · UNA ESTACIÓN</strong><time>${escapeHtml(fmtTime(trigger.time))}</time></span>
+      <span class="monitor-event-coords">${escapeHtml(trigger.network)}.${escapeHtml(trigger.station)}</span>
+      <span class="monitor-event-meta">Fase ${escapeHtml(trigger.phase)} · STA/LTA ${Number(trigger.candidateRatio || 0).toFixed(2)}</span>
+      <span class="monitor-event-magnitude">Pendiente de asociación con otra estación</span>
+      <span class="monitor-event-meta">Esta detección individual no confirma un sismo.</span>
+    </article>` : "";
+    host.innerHTML = triggerCard + '<div class="monitor-empty">El detector está activo. Cuando otra estación registre una llegada P compatible, se generará una alerta de actividad de red.</div>';
     return;
   }
   host.innerHTML = state.monitor.events.map((event, index) => {
     const solution = event.solution || {};
+    if (event.status === "network_candidate" || !event.solution) {
+      const stations = (event.stationLocations || []).map(row => `${row.network}.${row.station}`).join(" · ");
+      return `<button type="button" class="monitor-event-card candidate ${index === 0 ? "good" : ""}" data-event-id="${escapeHtml(event.id)}">
+        <span class="monitor-event-top"><strong>POSIBLE ACTIVIDAD SÍSMICA · EN EVALUACIÓN</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></span>
+        <span class="monitor-event-coords">${Number(event.stationCount || 0)} estaciones asociadas</span>
+        <span class="monitor-event-meta">${Number(event.pCount || 0)} fases P · ${Number(event.sCount || 0)} fases S · mínimo ${Number(event.minimumStations || state.monitor.minStations)}</span>
+        <span class="monitor-event-meta">Primera llegada UTC: ${escapeHtml(fmtTime(event.firstArrival))}</span>
+        <span class="monitor-event-magnitude">Magnitud pendiente de localización</span>
+        <span class="monitor-event-meta">${escapeHtml(event.locationAttempt?.message || event.reviewStatus || "Esperando fases adicionales")}</span>
+        <span class="monitor-event-meta">${escapeHtml(stations)} · Ver estaciones en mapa ↗</span>
+      </button>`;
+    }
     return `<button type="button" class="monitor-event-card ${index === 0 ? "good" : ""}" data-event-id="${escapeHtml(event.id)}">
       <span class="monitor-event-top"><strong>LOCALIZACIÓN PRELIMINAR · REVISAR</strong><time>${escapeHtml(fmtTime(event.detectedAt))}</time></span>
       <span class="monitor-event-coords">${Number(solution.latitude).toFixed(3)}° · ${Number(solution.longitude).toFixed(3)}°</span>
@@ -1398,6 +1503,34 @@ function renderActiveEventPanel() {
   if (!panel) return;
   const event = state.monitor.events.find(row => row.id === state.monitor.activeEventId) || state.monitor.events[0];
   if (!event) {
+    const trigger = state.monitor.lastStationTrigger;
+    const triggerAge = trigger?.receivedAt ? Date.now() - new Date(trigger.receivedAt).getTime() : Infinity;
+    if (trigger && triggerAge <= 180000) {
+      panel.classList.add("candidate-active");
+      $("activeEventStatus").textContent = "SEÑAL DETECTADA · UNA ESTACIÓN";
+      $("activeEventTime").textContent = fmtTime(trigger.time);
+      $("activeEventTitle").textContent = `Actividad candidata en ${trigger.network}.${trigger.station}`;
+      $("activeEventCoordinates").textContent = `${Number(trigger.latitude).toFixed(3)}°, ${Number(trigger.longitude).toFixed(3)}° · fase ${trigger.phase}`;
+      $("activeEventMagnitude").textContent = "—";
+      $("activeEventMagnitudeType").textContent = "PENDIENTE";
+      $("activeEventDepth").textContent = "—";
+      $("activeEventStations").textContent = "1";
+      $("activeEventRms").textContent = `STA/LTA ${Number(trigger.candidateRatio || 0).toFixed(2)}`;
+      $("activeEventML").textContent = "—";
+      $("activeEventMw").textContent = "—";
+      $("activeEventMww").textContent = "—";
+      $("activeEventMwwSource").classList.add("hidden");
+      $("activeEventMwwSource").removeAttribute("href");
+      const diagnosticHost = $("activeEventDiagnosticRows");
+      if (diagnosticHost) diagnosticHost.innerHTML = `<div class="active-event-diagnostic-row"><strong>${escapeHtml(trigger.network)}.${escapeHtml(trigger.station)}</strong><span>Fase ${escapeHtml(trigger.phase)} · canal ${escapeHtml(trigger.channel || "—")}</span><small>${Number(trigger.latitude).toFixed(3)}°, ${Number(trigger.longitude).toFixed(3)}°</small></div>`;
+      $("activeEventMagState").textContent = "El detector identificó una llegada candidata en una estación. Aún no se confirma un sismo: se requiere coincidencia temporal y espacial en otra estación.";
+      $("activeEventCenter").disabled = false;
+      $("activeEventCenter").onclick = () => {
+        if (state.map && Number.isFinite(Number(trigger.latitude)) && Number.isFinite(Number(trigger.longitude))) state.map.setView([Number(trigger.latitude), Number(trigger.longitude)], Math.max(6, state.map.getZoom()));
+      };
+      return;
+    }
+    panel.classList.remove("candidate-active");
     $("activeEventStatus").textContent = state.monitor.running ? "MONITOR EN ESCUCHA" : "SIN EVENTO ASOCIADO";
     $("activeEventTime").textContent = "—";
     $("activeEventTitle").textContent = "Esperando una localización preliminar";
@@ -1419,6 +1552,35 @@ function renderActiveEventPanel() {
   }
   const sol = event.solution || {};
   const magnitude = event.magnitude || {};
+  if (event.status === "network_candidate" || !event.solution) {
+    panel.classList.add("candidate-active");
+    const stationCount = Number(event.stationCount || 0);
+    const stationNames = (event.stationLocations || []).map(row => `${row.network}.${row.station}`).join(" · ");
+    $("activeEventStatus").textContent = "POSIBLE ACTIVIDAD SÍSMICA · ASOCIACIÓN P";
+    $("activeEventTime").textContent = fmtTime(event.firstArrival || event.detectedAt);
+    $("activeEventTitle").textContent = "Detección de red en evaluación";
+    $("activeEventCoordinates").textContent = `${stationCount} estaciones con llegadas compatibles · ${stationNames || event.id}`;
+    $("activeEventMagnitude").textContent = "—";
+    $("activeEventMagnitudeType").textContent = "PENDIENTE";
+    $("activeEventDepth").textContent = "—";
+    $("activeEventStations").textContent = String(stationCount);
+    $("activeEventRms").textContent = "—";
+    $("activeEventML").textContent = "—";
+    $("activeEventMw").textContent = "—";
+    $("activeEventMww").textContent = "—";
+    $("activeEventMwwSource").classList.add("hidden");
+    $("activeEventMwwSource").removeAttribute("href");
+    const diagnosticHost = $("activeEventDiagnosticRows");
+    if (diagnosticHost) diagnosticHost.innerHTML = (event.stationLocations || []).map(row =>
+      `<div class="active-event-diagnostic-row"><strong>${escapeHtml(row.network)}.${escapeHtml(row.station)}</strong><span>Fases: ${escapeHtml((row.phases || []).join(" / "))}</span><small>${Number(row.latitude).toFixed(3)}°, ${Number(row.longitude).toFixed(3)}°</small></div>`
+    ).join("") || "Esperando estaciones asociadas.";
+    const attempt = event.locationAttempt?.message || "El sistema detectó coherencia temporal y espacial entre las llegadas P. Aún no existe un epicentro calculado; espera fases S y más estaciones.";
+    $("activeEventMagState").textContent = `${attempt} Esta alerta indica actividad candidata, no un terremoto confirmado.`;
+    $("activeEventCenter").disabled = false;
+    $("activeEventCenter").onclick = () => focusMapOnEvent(event.id);
+    return;
+  }
+  panel.classList.remove("candidate-active");
   const preferred = magnitude.preferred;
   const preferredValue = preferred && magnitude[preferred]?.value != null ? Number(magnitude[preferred].value).toFixed(2) : "—";
   $("activeEventStatus").textContent = sol.depthConstrained ? "LOCALIZACIÓN BILATERAL · BAJA CONFIANZA" : "LOCALIZACIÓN PRELIMINAR · REVISAR";

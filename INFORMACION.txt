@@ -10,84 +10,103 @@ obspy>=1.5.2,<1.6
 # INFORMACION DEL SISTEMA
 # -----------------------------------------------------------------------------
 # Aplicacion web de monitoreo y analisis sismologico centrada en Chile.
-# El mapa nacional permite observar estaciones, actividad, asociaciones y eventos
-# preliminares. El sistema incorpora gestion de estaciones, filtros, exclusiones,
-# inspeccion de trazas, revision de fases, parametros de deteccion y exportacion.
+# El mapa muestra estaciones, senales detectadas, asociaciones de red y eventos
+# preliminares. Mantiene herramientas de inspeccion, fases, configuracion y magnitudes.
 #
-# ADQUISICION DE DATOS
-# - Descubre estaciones y canales desde FDSN Station del Centro Sismologico Nacional.
-# - Intenta recibir MiniSEED de forma continua mediante SeedLink cuando el host y
-#   puerto configurados aceptan clientes externos.
-# - Si SeedLink no esta disponible, utiliza solicitudes FDSN DataSelect por ventanas.
-#   Este respaldo es periodico y no equivale a una transmision continua.
-# - El usuario debe mantener abierta la sesion de monitor en el navegador.
-# - El alojamiento gratuito puede suspenderse por inactividad, reinicios o limites
-#   de uso. No se garantiza operacion 24/7.
+# ADQUISICION
+# - Descubre inventario y canales mediante FDSN Station del CSN.
+# - Intenta recibir trazas continuas mediante SeedLink en el endpoint configurado.
+# - Si la conexion SeedLink no se establece, no entrega paquetes o queda silenciosa,
+#   el monitor pasa al respaldo FDSN DataSelect por ventanas; este respaldo es
+#   periodico y no equivale a una transmision continua.
+# - El selector SeedLink usa codigos de canal reales (HHZ, BHN, BHE, etc.); nunca
+#   envia etiquetas internas como MIX.
+# - El usuario debe mantener abierta la sesion web. Render Free puede suspenderse,
+#   reiniciarse o alcanzar limites de uso; no se garantiza vigilancia 24/7.
 #
-# ESTACIONES Y DETECCION
-# - El inventario geografico se descubre automaticamente dentro de la region configurada.
-# - Las estaciones pueden buscarse, inspeccionarse y excluirse desde el panel de red.
-# - Las preferencias, exclusiones, mapa inicial y umbrales se guardan en el navegador.
-# - STA/LTA y refinamiento AIC proponen llegadas P/S; no certifican por si solos
-#   que se trate de un sismo.
-# - La asociacion admite desde dos estaciones unicas: exige una fase P en ambas
-#   y al menos una fase S compatible. Con dos estaciones se fija profundidad de
-#   prueba a 10 km y la solucion queda expresamente marcada de baja confianza.
-# - Con tres o mas estaciones se intenta resolver latitud, longitud, profundidad
-#   y origen, aplicando controles de RMS, GAP, condicion numerica y profundidad.
-# - El maximo de estaciones por evento lo determina el numero de estaciones
-#   recibidas en la sesion, con un techo de recursos del servidor (64). El monitor
-#   descubre y usa la red disponible; no requiere seleccionar estaciones a mano.
-# - Se conservan hasta 420 s de trazas por canal, en float32, para no perder las
-#   ventanas P/ruido cuando las S de estaciones mas lejanas llegan mas tarde.
-# - Si una estacion aporta P pero el detector no marca su S, el motor calcula una
-#   llegada S teorica con TauP/IASP91 para orientar las ventanas de amplitud y el
-#   espectro. Esa S predicha se identifica como teorica y no como pick observado.
+# DETECCION Y ALERTAS
+# - El detector analiza componentes verticales para candidatos P y horizontales
+#   para candidatos S mediante STA/LTA acumulativo, histeresis y refinamiento AIC.
+# - Valores iniciales: STA 0,5 s; LTA 8 s; disparo 2,8; apagado 1,1; razon minima 2,8.
+# - Una llegada individual se muestra como senal detectada en una estacion; NO se
+#   etiqueta como sismo ni como evento de red confirmado.
+# - Dos o mas llegadas P en estaciones distintas, temporal y espacialmente
+#   compatibles, generan una alerta visible de POSIBLE ACTIVIDAD SISMICA antes de
+#   esperar fase S o calcular el hipocentro.
+# - La ventana de asociacion nacional por defecto es 600 s y admite 120-720 s, para
+#   conservar el movimiento de primeras llegadas entre el norte y sur de Chile.
+# - Los eventos candidatos permanecen visibles aunque la localizacion falle o
+#   resulte debil; se adjunta diagnostico de RMS, GAP y estabilidad.
+# - El detector prioriza la llegada reciente para que una coda fuerte anterior no
+#   oculte un nuevo arribo de menor amplitud.
+# - Los candidatos son experimentales; ruido, actividad instrumental y transitorios
+#   pueden producir falsos positivos. La confirmacion requiere revision.
+#
+# BUFFER E INVENTARIO
+# - Las ventanas FDSN superpuestas se combinan por indice de muestra; no se reinicia
+#   el historial STA/LTA cuando dos respuestas se solapan.
+# - Se conservan hasta 720 s de trazas por canal en float32.
+# - El muestreo de estaciones prioriza primero las estaciones marcadas activas y
+#   mantiene dispersion geografica; usa estaciones no verificadas para completar
+#   el cupo solo cuando faltan estaciones activas.
+# - Limites operativos predeterminados: hasta 64 estaciones SeedLink y 48 FDSN,
+#   sujeto a inventario real, memoria y recursos del servicio.
+# - El maximo usado por evento se determina automaticamente a partir de las
+#   estaciones recibidas en la sesion, con tope de 64; no requiere seleccion manual.
+#
+# LOCALIZACION
+# - Minimo predeterminado: dos estaciones unicas, con fase P en ambas y al menos
+#   una fase S observada y compatible. El sistema no inventa una fase S observada.
+# - Con dos estaciones se fija profundidad de prueba a 10 km. Es una restriccion
+#   matematica de muy baja confianza, no una profundidad medida.
+# - Con tres o mas estaciones intenta resolver latitud, longitud, profundidad y
+#   tiempo de origen sin fijar profundidad.
+# - Se revisan residuos, RMS, GAP azimutal, convergencia, condicion numerica y
+#   limites de busqueda. Una asociacion puede existir aunque no logre localizarse.
+# - Si falta S observada, TauP puede orientar una ventana espectral/amplitud teorica;
+#   esa llegada se mantiene separada de los picks observados.
 #
 # MAGNITUDES
-# - ML: simula Wood-Anderson de periodo libre 0,8 s y mide amplitudes P/S de
-#   componentes horizontales. Aplica el corte de estaciones a menos de 600 km.
-#   La referencia del articulo CSN es 0,001 mm a 100 km. El termino de atenuacion
-#   provisional procede de Bakun-Joyner (California central), NO calibrado en Chile.
-# - ML se intenta con dos o mas estaciones con amplitud Wood-Anderson valida;
-#   con dos estaciones se marca preliminar de baja confianza.
+# - ML: simulacion Wood-Anderson, periodo libre 0,8 s, amplitudes horizontales y
+#   corte epicentral de 600 km. Se intenta con dos o mas estaciones validas.
+# - La referencia de amplitud del articulo CSN es 0,001 mm a 100 km. El termino de
+#   atenuacion actualmente usado como aproximacion procede de Bakun-Joyner en
+#   California central y NO esta calibrado para Chile.
 # - Mw: ajuste espectral Brune omega-cuadrado con parametros de propagacion asumidos.
-#   Se intenta desde el umbral ML configurable y tambien como alternativa si ML no
-#   puede calcularse pero existen dos espectros S validos. Con dos estaciones se
-#   marca preliminar de baja confianza; no es una inversion oficial del CSN.
-# - Mww: solo se adjunta cuando existe una solucion W-phase publicada por el CSN
-#   que coincide en tiempo y ubicacion. Esta aplicacion no ejecuta localmente una
-#   inversion W-phase independiente.
-# - El umbral ML/Mw es configurable y operativo; no es un umbral impuesto por el CSN.
-# - Las magnitudes preliminares no deben interpretarse como valores oficiales.
+#   Se intenta desde el umbral ML configurable y como respaldo si ML no es calculable
+#   pero existen al menos dos espectros validos. Con dos estaciones es baja confianza.
+# - Mww: se adjunta solo cuando existe una solucion W-phase publicada por el CSN
+#   compatible en tiempo y ubicacion. La aplicacion no ejecuta inversion W-phase propia.
+# - ML, Mw y Mww son metodos distintos. Una Mw Brune nunca se etiqueta como Mww.
+# - Los calculos preliminares no son magnitudes oficiales ni deben usarse como alerta.
 #
-# CONFIGURACION
-# - El panel Configuracion controla region, adquisicion, filtros, ventanas STA/LTA,
-#   umbrales de disparo, asociacion, minimo/maximo de estaciones, calidad, mapa,
-#   notificaciones y umbral operativo de magnitud.
-# - Exportacion e importacion de configuracion en JSON.
-# - Restaurar valores predeterminados desde el panel.
+# INTERFAZ Y CONFIGURACION
+# - El mapa satelital/topografico es el centro operativo; muestra estaciones y marcas
+#   de deteccion en sus coordenadas reales.
+# - Un click en una estacion abre su inspector y trazas recientes.
+# - Las preferencias se guardan en el navegador: region, estaciones excluidas,
+#   umbrales, filtros, asociacion, calidad, mapa, notificaciones y tema visual.
+# - La configuracion se puede exportar/importar en JSON y restablecer.
+# - El modo oscuro/claro es nativo y persistente.
 #
 # DESPLIEGUE EN RENDER
-# - Runtime: Python 3.12.8 (archivo .python-version).
+# - Python 3.12.8, declarado en .python-version.
 # - Build Command: pip install -r INFORMACION.txt
 # - Start Command: uvicorn app:app --host 0.0.0.0 --port $PORT
 # - Health Check Path: /api/ready
-# - No instalar Python ni ObsPy en el computador del usuario: se ejecutan en Render.
-# - Si el servicio Render existente conserva un Build Command anterior, cambiarlo
-#   en Settings por: pip install -r INFORMACION.txt
+# - Python, ObsPy y SciPy se ejecutan en Render; el usuario solo necesita navegador.
 #
 # ENDPOINTS
-# - GET /api/ready: disponibilidad local del backend.
-# - GET /api/health/sources: prueba opcional de conectividad FDSN.
+# - GET /api/ready: estado local del backend.
+# - GET /api/health/sources: conectividad de servicios FDSN.
 # - GET /api/monitor/config: configuracion efectiva del motor.
-# - GET /api/magnitude/wphase/status: diagnostico del catalogo W-phase del CSN.
-# - GET /api/stations: consulta manual del inventario.
-# - POST /api/analyze: descarga y analisis manual de una ventana MiniSEED.
-# - POST /api/locate: localizacion manual desde fases confirmadas.
-# - WS /ws/monitor: sesion automatica de adquisicion, deteccion y asociacion.
+# - GET /api/magnitude/wphase/status: diagnostico del catalogo W-phase.
+# - GET /api/stations: inventario manual de estaciones.
+# - POST /api/analyze: descarga y analisis manual de MiniSEED.
+# - POST /api/locate: localizacion manual con fases confirmadas.
+# - WS /ws/monitor: adquisicion, deteccion, asociacion y localizacion automatica.
 #
-# FUENTES PRINCIPALES
+# FUENTES
 # - https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/
 # - https://www.csn.uchile.cl/focalmechanism/
 # - https://eew.csn.uchile.cl/seedlink/
@@ -95,26 +114,16 @@ obspy>=1.5.2,<1.6
 # - https://eew.csn.uchile.cl/fdsnws/dataselect/1/
 # - https://eew.csn.uchile.cl/fdsnws/availability/1/
 #
-# LIMITACIONES Y USO
-# - No es un sistema de alerta temprana, un servicio oficial ni un reemplazo del CSN.
-# - La atenuacion ML y los parametros Brune requieren calibracion regional y
-#   comparacion retrospectiva con eventos del catalogo chileno.
-# - La deteccion automatica puede presentar falsos positivos por ruido o transitorios.
-# - Los registros y el historial de sesion se conservan en memoria del monitor y en
-#   el navegador; exporta el historial para conservar una copia.
-
-# ACTUALIZACION OPERATIVA
-# - Localizacion bilateral experimental: 2 estaciones con P en ambas y al menos una S;
-#   fija profundidad provisional a 10 km y conserva una etiqueta de muy baja confianza.
-# - Con 3 o mas estaciones se intenta resolver latitud, longitud, profundidad y origen.
-# - La estimacion ML de red y el ajuste espectral Mw aceptan 2 estaciones validas;
-#   dos estaciones siempre producen resultados de baja confianza.
-# - El maximo de estaciones de un evento se decide automaticamente con las estaciones
-#   descubiertas, limitado por la capacidad de adquisicion del servidor (64 SeedLink /
-#   48 FDSN de respaldo y maximo de 64 estaciones por asociacion).
-# - El calculo de magnitud espera a que las ventanas S teoricas/observadas hayan
-#   podido entrar en los buffers (con espera limitada) y presenta un diagnostico
-#   por estacion/canal para explicar por que una amplitud o espectro fue descartado.
-# - Una solucion con dos estaciones no resuelve profundidad; el 10 km fijo es una
-#   restriccion de trabajo, no una medicion. La magnitud de dos estaciones se
-#   conserva como preliminar y no debe confundirse con una magnitud oficial.
+# LIMITACIONES
+# - La deteccion automatica puede producir falsos positivos y no es un sistema de
+#   alerta temprana ni sustituye al Centro Sismologico Nacional.
+# - La localizacion bilateral fija profundidad; ML y Mw requieren validacion y
+#   calibracion regional retrospectiva; Mww depende del catalogo publicado.
+# - En esta revision se han probado las etapas de detector/asociador con formas de
+#   onda sinteticas y pruebas automatizadas. El acceso externo TCP SeedLink, la
+#   descarga FDSN y las magnitudes con registros reales deben verificarse desde Render.
+# - Si no hay trazas, revisar estado de adquisicion y errores de ciclo. Si hay trazas
+#   pero no picks, revisar canales, ruido, relacion STA/LTA y advertencias del detector.
+# - Si hay picks individuales pero no alerta, comprobar coherencia espacial/temporal,
+#   ventana de asociacion y minimo de estaciones. Si hay candidato sin ubicacion,
+#   revisar su locationAttempt; la alerta de candidato permanece visible.

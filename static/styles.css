@@ -722,3 +722,22 @@ body[data-theme="dark"] .settings-dialog::backdrop{background:rgba(0,0,0,.72)}
 .active-event-diagnostic-row strong{font:600 10px var(--mono);color:var(--ink)}
 .active-event-diagnostic-row span{line-height:1.4}
 .active-event-diagnostic-row small{color:var(--muted);line-height:1.4}
+
+/* Alertas de red: candidato P visible antes de la inversión hipocentral. */
+.monitor-event-card.candidate{border-left:3px solid #d69a3c;background:#192b35}
+.monitor-event-card.candidate .monitor-event-top strong{color:#f2c36d}
+.monitor-event-card.candidate .monitor-event-coords{font-size:13px;color:#ffe0a1}
+.monitor-event-card.candidate .monitor-event-magnitude{font-size:8px;color:#f2c36d;font-weight:700}
+.active-event-card.candidate-active{border-color:#c58b39;box-shadow:0 8px 28px rgba(121,79,24,.18)}
+.active-event-card.candidate-active .floating-status-dot{background:#d69a3c;box-shadow:0 0 0 3px rgba(214,154,60,.18)}
+.active-event-card.candidate-active .active-event-magnitude strong{color:#a76b16}
+body[data-theme="dark"] .monitor-event-card.candidate{background:#31291c;border-color:#70562e}
+body[data-theme="dark"] .monitor-event-card.candidate .monitor-event-top strong,
+body[data-theme="dark"] .monitor-event-card.candidate .monitor-event-magnitude{color:#f0c477}
+body[data-theme="dark"] .active-event-card.candidate-active{border-color:#806331}
+
+.monitor-event-card.station-trigger{border-left:3px solid #d6a34c;background:#25231e}
+.monitor-event-card.station-trigger .monitor-event-top strong{color:#f2ca77}
+.monitor-event-card.station-trigger .monitor-event-coords{color:#f9e5b5}
+body[data-theme="light"] .monitor-event-card.station-trigger{background:#fff9e9;border-color:#ead7a8}
+body[data-theme="light"] .monitor-event-card.station-trigger .monitor-event-top strong,body[data-theme="light"] .monitor-event-card.station-trigger .monitor-event-coords{color:#8a5b12}

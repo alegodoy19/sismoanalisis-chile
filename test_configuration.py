@@ -14,8 +14,11 @@ from app import (
     _even_station_sample,
     _parse_station_text_inventory,
     _AutoNetworkAssociator,
+    _AutomaticMonitorWorker,
+    _seedlink_selectors,
     _predict_s_arrival_epoch,
     detect_recent_candidate,
+    merge_waveform_buffer,
     normalize_monitor_settings,
 )
 
@@ -25,6 +28,10 @@ class MonitorConfigurationTests(unittest.TestCase):
         cfg = normalize_monitor_settings({})
         self.assertEqual(cfg["region"]["minlatitude"], -60.0)
         self.assertEqual(cfg["magnitudeSwitchThreshold"], 4.5)
+        self.assertEqual(cfg["triggerOn"], 2.8)
+        self.assertEqual(cfg["triggerOff"], 1.1)
+        self.assertEqual(cfg["minimumCandidateRatio"], 2.8)
+        self.assertEqual(cfg["associationWindowSeconds"], 600)
         self.assertEqual(cfg["maximumRmsSeconds"], 2.5)
         self.assertEqual(DEFAULT_MONITOR_SETTINGS["maxFdsnStations"], 48)
 
@@ -83,55 +90,271 @@ class StationInventoryTests(unittest.TestCase):
         self.assertEqual(len({r["station"] for r in selected}), 6)
         self.assertGreater(max(r["latitude"] for r in selected) - min(r["latitude"] for r in selected), 15)
 
+    def test_station_sampler_uses_live_stations_before_unverified_inventory(self):
+        stations = [
+            {"network": "CI", "station": f"LIVE{i}", "latitude": -20 - i * 8,
+             "longitude": -70 - (i % 2), "status": "activo", "latencySeconds": 5 + i}
+            for i in range(4)
+        ] + [
+            {"network": "CI", "station": f"UNK{i}", "latitude": -22 - i,
+             "longitude": -75, "status": "sin verificar", "latencySeconds": None}
+            for i in range(6)
+        ]
+        selected = _even_station_sample(stations, 3)
+        self.assertEqual(len(selected), 3)
+        self.assertTrue(all(row["status"] == "activo" for row in selected))
+
+
+class SeedLinkChannelSelectionTests(unittest.TestCase):
+    def test_mixed_band_station_uses_valid_exact_channel_selectors(self):
+        station = {
+            "network": "CI", "station": "MIX1", "selector": "MIX",
+            "channels": [
+                {"channel": "HHZ"}, {"channel": "BHN"}, {"channel": "BHE"},
+            ],
+        }
+        self.assertEqual(_seedlink_selectors(station), ["HHZ", "BHN", "BHE"])
+        self.assertNotIn("MIX", _seedlink_selectors(station))
+
+
+class SeedLinkWatchdogTests(unittest.TestCase):
+    def test_accepted_but_silent_seedlink_connection_fails_over_after_timeout(self):
+        import os
+        import queue
+        from unittest.mock import patch
+
+        class FakeSocket:
+            def settimeout(self, value): pass
+            def shutdown(self, how): pass
+            def close(self): pass
+        class FakeConnection:
+            def __init__(self): self.socket = FakeSocket()
+            def terminate(self): pass
+        class FakeClient:
+            def __init__(self):
+                self.conn = FakeConnection()
+                self.capabilities = ["multistation"]
+                self.selections = []
+            def select_stream(self, network, station, selector):
+                self.selections.append((network, station, selector))
+            def run(self): pass
+        class FakeThread:
+            def __init__(self, target, **kwargs): self.target = target
+            def start(self): pass
+            def is_alive(self): return True
+            def join(self, timeout=None): pass
+        class FakeProbe:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        client = FakeClient()
+        easy = types.ModuleType("obspy.clients.seedlink.easyseedlink")
+        easy.create_client = lambda *args, **kwargs: client
+        seedlink_pkg = types.ModuleType("obspy.clients.seedlink")
+        seedlink_pkg.__path__ = []
+        clients_pkg = types.ModuleType("obspy.clients")
+        clients_pkg.__path__ = []
+        obspy_pkg = types.ModuleType("obspy")
+        obspy_pkg.__path__ = []
+        worker = _AutomaticMonitorWorker(queue.Queue(), min_stations=2)
+        worker.stations = [
+            {"network": "CI", "station": "A", "selector": "HH?", "channels": [{"channel": "HHZ"}, {"channel": "HHN"}, {"channel": "HHE"}]},
+            {"network": "CI", "station": "B", "selector": "MIX", "channels": [{"channel": "HHZ"}, {"channel": "BHN"}, {"channel": "BHE"}]},
+        ]
+        # The first monotonic call starts the watchdog; the second simulates an
+        # elapsed interval beyond the no-packet deadline without sleeping.
+        with patch.dict(sys.modules, {
+            "obspy": obspy_pkg,
+            "obspy.clients": clients_pkg,
+            "obspy.clients.seedlink": seedlink_pkg,
+            "obspy.clients.seedlink.easyseedlink": easy,
+        }), patch("app.socket.create_connection", return_value=FakeProbe()),              patch("app.threading.Thread", FakeThread),              patch("app.time.monotonic", side_effect=[100.0, 126.0]),              patch.dict(os.environ, {"SEEDLINK_NO_DATA_TIMEOUT_SECONDS": "25"}):
+            with self.assertRaisesRegex(RuntimeError, "no entregó ninguna traza"):
+                worker._run_seedlink()
+        self.assertIn(("CI", "B", "HHZ"), client.selections)
+        self.assertIn(("CI", "B", "BHN"), client.selections)
+        self.assertNotIn(("CI", "B", "MIX"), client.selections)
+
 
 class LiveDetectorWiringTests(unittest.TestCase):
-    def test_configurable_sta_lta_arguments_reach_obspy_trigger(self):
-        # Stub only the ObsPy trigger import: this checks that live-session
-        # preferences are wired into the detector, without claiming a waveform
-        # processing integration test when ObsPy is not installed here.
-        calls = {}
-        trigger_module = types.ModuleType("obspy.signal.trigger")
+    def test_configurable_sta_lta_detects_a_synthetic_recent_onset(self):
+        class Stats:
+            sampling_rate = 10.0
+            starttime = datetime.now(timezone.utc) - timedelta(seconds=100)
+            endtime = starttime + timedelta(seconds=100)
+            channel = "HHZ"
 
-        def classic_sta_lta(data, nsta, nlta):
-            calls["windows"] = (nsta, nlta)
-            curve = np.zeros(len(data), dtype=float)
-            curve[800:830] = 6.2
-            return curve
+        class Trace:
+            stats = Stats()
+            data = np.random.default_rng(2).normal(0, 0.01, 1000)
 
-        def trigger_onset(curve, on, off):
-            calls["thresholds"] = (on, off)
-            return [(800, 829)]
-
-        trigger_module.classic_sta_lta = classic_sta_lta
-        trigger_module.trigger_onset = trigger_onset
-        obspy_module = types.ModuleType("obspy")
-        obspy_module.__path__ = []
-        signal_module = types.ModuleType("obspy.signal")
-        signal_module.__path__ = []
-        with patch.dict(sys.modules, {
-            "obspy": obspy_module,
-            "obspy.signal": signal_module,
-            "obspy.signal.trigger": trigger_module,
-        }):
-            class Stats:
-                sampling_rate = 10.0
-                starttime = datetime.now(timezone.utc) - timedelta(seconds=100)
-                endtime = starttime + timedelta(seconds=100)
-                channel = "HHZ"
-
-            class Trace:
-                stats = Stats()
-                data = np.random.default_rng(2).normal(0, 0.02, 1000)
-
-            pick = detect_recent_candidate(
-                Trace(), "P", recent_seconds=60, sta_seconds=0.4, lta_seconds=6.0,
-                trigger_on=5.0, trigger_off=1.8,
-            )
+        # Add a short impulsive arrival with a damped coda at t=80 s.
+        idx = 800
+        t = np.arange(80) / 10.0
+        pulse = 0.65 * np.sin(2 * np.pi * 3.0 * t) * np.exp(-t * 1.1)
+        Trace.data[idx:idx + len(pulse)] += pulse
+        pick = detect_recent_candidate(
+            Trace(), "P", recent_seconds=60, sta_seconds=0.4, lta_seconds=6.0,
+            trigger_on=5.0, trigger_off=1.8,
+        )
         self.assertIsNotNone(pick)
-        self.assertEqual(calls["windows"], (4, 60))
-        self.assertEqual(calls["thresholds"], (5.0, 1.8))
         self.assertEqual(pick["phase"], "P")
         self.assertEqual(pick["source"], "auto")
+        self.assertEqual(pick["triggerOn"], 5.0)
+        self.assertEqual(pick["triggerOff"], 1.8)
+        self.assertGreaterEqual(pick["candidateRatio"], 5.0)
+
+    def test_detector_selects_newest_recent_arrival_not_older_stronger_coda(self):
+        class Stats:
+            sampling_rate = 20.0
+            starttime = datetime.now(timezone.utc) - timedelta(seconds=100)
+            endtime = starttime + timedelta(seconds=99.95)
+            channel = "HHZ"
+
+        class Trace:
+            stats = Stats()
+
+        rng = np.random.default_rng(45)
+        Trace.data = rng.normal(0, 0.01, 2000)
+        for onset, amplitude in ((40.0, 0.8), (80.0, 0.4)):
+            index = int(onset * Stats.sampling_rate)
+            t = np.arange(int(5 * Stats.sampling_rate)) / Stats.sampling_rate
+            Trace.data[index:index + len(t)] += amplitude * np.sin(2 * np.pi * 3 * t) * np.exp(-1.1 * t)
+        pick = detect_recent_candidate(Trace(), "P", recent_seconds=95, trigger_on=2.8, trigger_off=1.1)
+        self.assertIsNotNone(pick)
+        offset = (datetime.fromisoformat(pick["time"].replace("Z", "+00:00")) - Stats.starttime).total_seconds()
+        self.assertAlmostEqual(offset, 80.0, delta=2.0)
+
+
+class RollingWaveformBufferTests(unittest.TestCase):
+    def test_overlapping_fdsn_windows_are_merged_instead_of_reset(self):
+        start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        first = np.arange(70, dtype=np.float32)
+        buffer = merge_waveform_buffer(None, first, start.timestamp(), start, 1.0)
+        second_start = start + timedelta(seconds=60)
+        second = np.arange(60, 130, dtype=np.float32)
+        buffer = merge_waveform_buffer(buffer, second, second_start.timestamp(), second_start, 1.0)
+        self.assertEqual(len(buffer["data"]), 130)
+        np.testing.assert_array_equal(buffer["data"], np.arange(130, dtype=np.float32))
+        self.assertEqual(buffer["start"], start)
+
+    def test_real_gap_resets_sta_lta_history(self):
+        start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+        buffer = merge_waveform_buffer(None, np.arange(70, dtype=np.float32), start.timestamp(), start, 1.0)
+        later = start + timedelta(seconds=80)
+        buffer = merge_waveform_buffer(buffer, np.arange(10, dtype=np.float32), later.timestamp(), later, 1.0)
+        self.assertEqual(len(buffer["data"]), 10)
+        self.assertEqual(buffer["start"], later)
+
+
+class NetworkCandidateAlertTests(unittest.TestCase):
+    def test_two_spatially_compatible_picks_emit_candidate_without_waiting_for_s(self):
+        emitted = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=2, max_stations=64)
+        base = "2026-12-07T00:00:00Z"
+        associator.add({"network": "CI", "station": "A", "latitude": -33.0, "longitude": -72.0,
+                        "phase": "P", "time": base, "candidateRatio": 5.2, "score": 0.8})
+        associator.add({"network": "CI", "station": "B", "latitude": -34.0, "longitude": -71.0,
+                        "phase": "P", "time": "2026-12-07T00:00:30Z", "candidateRatio": 4.8, "score": 0.7})
+        candidates = [row for row in emitted if row.get("type") == "candidate"]
+        self.assertTrue(candidates)
+        candidate = candidates[-1]["candidate"]
+        self.assertEqual(candidate["status"], "network_candidate")
+        self.assertEqual(candidate["stationCount"], 2)
+        self.assertIsNone(candidate["solution"])
+        self.assertEqual(candidate["sCount"], 0)
+
+    def test_two_synthetic_station_traces_produce_a_visible_network_candidate(self):
+        """Exercise the real worker path: buffer -> STA/LTA/AIC -> pick -> association -> candidate."""
+        from datetime import datetime, timedelta, timezone
+        import queue
+        from unittest.mock import patch
+
+        class FakeTrace:
+            def __init__(self, data, header=None):
+                self.data = np.asarray(data, dtype=np.float64)
+                header = header or {}
+                self.stats = types.SimpleNamespace(**header)
+                self.stats.endtime = self.stats.starttime + timedelta(seconds=(len(self.data) - 1) / self.stats.sampling_rate)
+            def detrend(self, kind):
+                if kind == "demean":
+                    self.data = self.data - float(np.mean(self.data))
+                elif kind == "linear":
+                    x = np.arange(len(self.data), dtype=np.float64)
+                    coef = np.polyfit(x, self.data, 1)
+                    self.data = self.data - np.polyval(coef, x)
+            def filter(self, *args, **kwargs):
+                return self
+
+        obspy = types.ModuleType("obspy")
+        obspy.Trace = FakeTrace
+        out = queue.Queue()
+        worker = _AutomaticMonitorWorker(out, min_stations=2, max_stations=64)
+        worker.mode = "fdsn_poll"
+        worker.station_map = {
+            ("CI", "A"): {"latitude": -33.0, "longitude": -72.0, "elevation": 0},
+            ("CI", "B"): {"latitude": -34.0, "longitude": -71.0, "elevation": 0},
+        }
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(seconds=100)
+        sr = 20.0
+
+        def make_signal(event_offset_seconds):
+            rng = np.random.default_rng(23)
+            data = rng.normal(0.0, 0.01, int(sr * 100)).astype(np.float64)
+            idx = int(event_offset_seconds * sr)
+            t = np.arange(int(sr * 5)) / sr
+            pulse = 0.65 * np.sin(2 * np.pi * 3.0 * t) * np.exp(-t * 1.1)
+            data[idx:idx + len(pulse)] += pulse
+            return data
+
+        with patch.dict(sys.modules, {"obspy": obspy}):
+            for station, latitude, longitude, offset in (("A", -33.0, -72.0, 80.0), ("B", -34.0, -71.0, 84.0)):
+                trace = FakeTrace(make_signal(offset), {
+                    "network": "CI", "station": station, "location": "00", "channel": "HHZ",
+                    "sampling_rate": sr, "starttime": start,
+                })
+                worker._process_trace(trace)
+
+        messages = []
+        while not out.empty():
+            messages.append(out.get_nowait())
+        picks = [row for row in messages if row.get("type") == "pick"]
+        candidates = [row for row in messages if row.get("type") == "candidate"]
+        telemetry = [row for row in messages if row.get("type") == "telemetry"]
+        self.assertEqual(len(picks), 2, f"Expected two phase picks, got {[row.get('message') for row in messages if row.get('type') == 'status']}")
+        self.assertTrue(telemetry, "The UI must receive acquisition telemetry while the detector is processing traces.")
+        self.assertGreaterEqual(telemetry[0]["tracePackets"], 1)
+        self.assertTrue(candidates, "Two compatible synthetic station arrivals must create a visible network candidate.")
+        candidate = candidates[-1]["candidate"]
+        self.assertEqual(candidate["stationCount"], 2)
+        self.assertEqual(candidate["status"], "network_candidate")
+        self.assertIsNone(candidate["solution"])
+
+    def test_national_network_association_keeps_long_p_moveout(self):
+        emitted = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=2, max_stations=64,
+                                             association_window_seconds=600)
+        associator.add({"network": "CI", "station": "NORTH", "latitude": -18.0, "longitude": -70.0,
+                        "phase": "P", "time": "2026-12-07T00:00:00Z", "candidateRatio": 4.5})
+        # A far-southern station may record the same national event several
+        # minutes later. This used to fall outside the 180-second association buffer.
+        associator.add({"network": "CI", "station": "SOUTH", "latitude": -53.0, "longitude": -72.0,
+                        "phase": "P", "time": "2026-12-07T00:05:00Z", "candidateRatio": 4.2})
+        candidates = [row for row in emitted if row.get("type") == "candidate"]
+        self.assertTrue(candidates)
+        self.assertEqual(candidates[-1]["candidate"]["stationCount"], 2)
+        self.assertEqual(candidates[-1]["candidate"]["pCount"], 2)
+
+    def test_incompatible_p_arrival_pair_does_not_raise_candidate(self):
+        emitted = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=2, max_stations=64)
+        associator.add({"network": "CI", "station": "A", "latitude": -33.0, "longitude": -72.0,
+                        "phase": "P", "time": "2026-12-07T00:00:00Z", "candidateRatio": 5.2})
+        # Only a few kilometres apart: a 45-second P arrival differential is implausible.
+        associator.add({"network": "CI", "station": "B", "latitude": -33.03, "longitude": -72.0,
+                        "phase": "P", "time": "2026-12-07T00:00:45Z", "candidateRatio": 5.0})
+        self.assertFalse(any(row.get("type") == "candidate" for row in emitted))
 
 
 class TwoStationMagnitudePipelineTests(unittest.TestCase):
@@ -189,6 +412,50 @@ class PredictedSMagnitudeWindowTests(unittest.TestCase):
         self.assertEqual(arrival_epoch, 1042.5)
         self.assertEqual(model.args[2], ["S", "Sn", "Sg"])
 
+    def test_candidate_remains_visible_when_location_quality_fails(self):
+        from unittest.mock import patch
+
+        emitted = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=2, max_stations=64)
+        p1 = {"network": "CI", "station": "A", "latitude": -33.0, "longitude": -72.0,
+              "phase": "P", "time": "2026-12-07T00:00:00Z", "candidateRatio": 5.2, "score": 0.8}
+        p2 = {"network": "CI", "station": "B", "latitude": -34.0, "longitude": -71.0,
+              "phase": "P", "time": "2026-12-07T00:00:30Z", "candidateRatio": 4.8, "score": 0.7}
+        s1 = {**p1, "phase": "S", "time": "2026-12-07T00:00:18Z", "candidateRatio": 4.0}
+        associator._publish_network_candidate([p1, p2], [p1, p2, s1])
+        self.assertEqual(len(associator.events), 1)
+        associator._solve_lock.acquire()
+        bad_solution = {
+            "converged": False, "depthConstrained": True, "usedStations": 2,
+            "latitude": -33.5, "longitude": -71.5, "rmsSeconds": 8.0,
+            "conditionNumber": None, "depthAtSearchBoundary": False,
+            "azimuthalGapDeg": 350, "quality": "Solucion debil",
+        }
+        with patch("app.locate_solution", return_value=bad_solution):
+            associator._solve_cluster([p1, p2, s1], 2)
+        self.assertEqual(len(associator.events), 1)
+        self.assertEqual(associator.events[0]["status"], "network_candidate")
+        self.assertIn("locationAttempt", associator.events[0])
+
+    def test_candidate_remains_visible_when_locator_throws(self):
+        from unittest.mock import patch
+
+        emitted = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=2, max_stations=64)
+        p1 = {"network": "CI", "station": "A", "latitude": -33.0, "longitude": -72.0,
+              "phase": "P", "time": "2026-12-07T00:00:00Z", "candidateRatio": 5.2}
+        p2 = {"network": "CI", "station": "B", "latitude": -34.0, "longitude": -71.0,
+              "phase": "P", "time": "2026-12-07T00:00:30Z", "candidateRatio": 4.8}
+        s1 = {**p1, "phase": "S", "time": "2026-12-07T00:00:18Z", "candidateRatio": 4.0}
+        associator._publish_network_candidate([p1, p2], [p1, p2, s1])
+        associator._solve_lock.acquire()
+        with patch("app.locate_solution", side_effect=RuntimeError("No se encontraron fases teoricas compatibles")):
+            associator._solve_cluster([p1, p2, s1], 2)
+        self.assertEqual(len(associator.events), 1)
+        self.assertEqual(associator.events[0]["status"], "network_candidate")
+        self.assertIn("locationAttempt", associator.events[0])
+        self.assertIn("fases teoricas", associator.events[0]["locationAttempt"]["message"])
+
 
 class TwoStationAssociationTests(unittest.TestCase):
     def test_two_p_picks_and_one_s_are_associated_without_four_station_barrier(self):
@@ -207,7 +474,7 @@ class TwoStationAssociationTests(unittest.TestCase):
                 "network": "CI", "station": station, "latitude": lat, "longitude": lon,
                 "elevation": 0, "phase": phase,
                 "time": (now + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
-                "score": 0.9, "source": "auto", "confirmed": False,
+                "score": 0.9, "candidateRatio": 5.1, "source": "auto", "confirmed": False,
             }
         picks = [
             pick("A", "P", 0, -33.0, -72.0),
