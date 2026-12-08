@@ -246,6 +246,48 @@ async function checkSourceDiagnostics() {
     pushDebugMessage("error", `Diagnóstico de fuentes: ${error.message}`);
   }
 }
+
+async function checkAcquisitionDiagnostics() {
+  const host = $("debugAcquisitionStatus");
+  const button = $("debugAcquisitionCheck");
+  if (!host || !state.debugMode) return;
+  if (button) { button.disabled = true; button.textContent = "Probando…"; }
+  host.textContent = "Consultando inventario, disponibilidad y descarga MiniSEED real desde el servidor desplegado…";
+  try {
+    const response = await fetch(`${API}/api/diagnostics/acquisition`, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    const svc = data.services || {};
+    const net = data.network || {};
+    const avail = data.availability || {};
+    const ds = data.dataSelect || {};
+    const pill = (label, ok, detail) => `<span class="debug-source-pill ${ok ? "ok" : "fail"}" title="${escapeHtml(detail || "")}">${escapeHtml(label)}: ${escapeHtml(detail || (ok ? "OK" : "SIN RESPUESTA"))}</span>`;
+    const svcRows = [
+      pill("Inventario", !!svc.station?.ok, svc.station?.version || svc.station?.error || "no probado"),
+      pill("DataSelect API", !!svc.dataselect?.ok, svc.dataselect?.version || svc.dataselect?.error || "no probado"),
+      pill("Availability API", !!svc.availability?.ok, svc.availability?.version || svc.availability?.error || "no probado"),
+      pill("Red", !!net.ok, `${Number(net.selected?.length || 0)} estaciones seleccionadas · ${Number(net.activeInMonitor || 0)} reportadas activas`),
+      pill("Archivo", !!avail.ok && Number(avail.spanCount || 0) > 0, `${Number(avail.spanCount || 0)} segmentos · último ${avail.latestEndUTC || avail.error || "sin segmentos"}`),
+      pill("MiniSEED", !!ds.ok, `${Number(ds.traceCount || 0)} trazas · ${Number(ds.sampleCount || 0).toLocaleString("es-CL")} muestras`),
+      pill("SeedLink TCP", !!data.seedlink?.ok, data.seedlink?.message || data.seedlink?.error || "sin respuesta"),
+    ];
+    host.innerHTML = `<div class="debug-source-status">${svcRows.join("")}</div><p>${escapeHtml(ds.message || "Sin resultado de DataSelect.")}</p>`;
+    pushDebugMessage(data.ok ? "info" : "error", `Prueba real de adquisición: ${ds.traceCount || 0} trazas / ${ds.sampleCount || 0} muestras; Availability=${avail.spanCount ?? "sin dato"} segmentos; SeedLink TCP=${data.seedlink?.ok ? "abierto" : "cerrado"}.`);
+    (ds.errors || []).slice(0, 8).forEach(item => pushDebugMessage("error", `Adquisición ${item.station || "CSN"}: ${item.message}`));
+    if (!data.ok && avail.spanCount > 0) {
+      pushDebugMessage("warning", `El archivo reporta cobertura hasta ${avail.latestEndUTC || "una fecha no identificada"}, pero DataSelect no devolvió MiniSEED utilizable.`);
+    } else if (!data.ok && avail.ok) {
+      pushDebugMessage("warning", "Availability no encontró segmentos para las estaciones seleccionadas en los últimos 30 minutos. No hay evidencia de muestras recientes para esas estaciones.");
+    }
+    renderDebugLog();
+  } catch (error) {
+    host.textContent = `Falló la prueba de adquisición: ${error.message}`;
+    pushDebugMessage("error", `Prueba de adquisición: ${error.message}`);
+    renderDebugLog();
+  } finally {
+    if (button) { button.disabled = false; button.textContent = "Probar muestras reales"; }
+  }
+}
 function applyTheme(theme, persist = true) {
   const selected = theme === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = selected;
@@ -1594,7 +1636,7 @@ function renderMonitorTraces() {
 function renderMonitorHistory() {
   const host = $("monitorEventList");
   if (!state.monitor.events.length) {
-    host.innerHTML = '<div class="monitor-empty event-empty-state"><span class="event-empty-symbol">⌁</span><strong>Sin actividad sísmica detectada</strong><span>Los eventos aparecerán aquí cuando varias estaciones registren señales compatibles.</span></div>';
+    host.innerHTML = '<div class="monitor-empty event-empty-state"><span class="event-empty-symbol">⌁</span><strong>Sin eventos candidatos todavía</strong><span>La vigilancia continúa; un evento aparecerá cuando varias estaciones registren señales compatibles.</span></div>';
     return;
   }
   host.innerHTML = state.monitor.events.map((event, index) => {
@@ -1827,6 +1869,7 @@ $("themeToggleButton")?.addEventListener("click", toggleTheme);
 $("debugModeToggleButton")?.addEventListener("click", toggleDebugMode);
 $("debugLogClear")?.addEventListener("click", () => { state.monitor.debugLog = []; renderDebugLog(); });
 $("debugSourceCheck")?.addEventListener("click", checkSourceDiagnostics);
+$("debugAcquisitionCheck")?.addEventListener("click", checkAcquisitionDiagnostics);
 $("settingsClose").addEventListener("click", () => $("settingsDialog").close());
 $("settingsCancel").addEventListener("click", () => $("settingsDialog").close());
 $("settingsSave").addEventListener("click", saveSettings);

@@ -173,8 +173,12 @@
         <div class="rail-heading"><div><span class="section-index">DIAGNÓSTICO INTERNO</span><h2>Registro del motor</h2></div><button type="button" id="debugLogClear" class="button outline small">Limpiar registro</button></div>
         <div class="debug-source-row">
           <div id="debugSourceStatus" class="debug-source-status" aria-live="polite">La conectividad con el inventario y los datos del CSN aún no se ha comprobado.</div>
-          <button type="button" id="debugSourceCheck" class="button outline small">Comprobar fuentes</button>
+          <div class="debug-source-actions">
+            <button type="button" id="debugSourceCheck" class="button outline small">Comprobar fuentes</button>
+            <button type="button" id="debugAcquisitionCheck" class="button primary small">Probar muestras reales</button>
+          </div>
         </div>
+        <div id="debugAcquisitionStatus" class="debug-acquisition-status" aria-live="polite">La prueba de adquisición descargará una muestra MiniSEED real desde Render.</div>
         <div id="debugRuntimeStats" class="debug-runtime-stats">Esperando telemetría del proceso de adquisición…</div>
         <div id="debugLogList" class="debug-log-list"><div class="monitor-empty">Los mensajes de adquisición, procesamiento y asociación aparecerán aquí.</div></div>
       </section>

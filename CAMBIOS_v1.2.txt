@@ -1,0 +1,53 @@
+SismoAnálisis Chile — v1.2
+Adquisición FDSN redundante y diagnóstico de muestras reales
+
+CAMBIOS
+
+1. Recuperación alternativa de DataSelect
+   - Se mantiene POST FDSN por lotes como ruta primaria.
+   - Cuando el POST responde HTTP 204, queda vacío, falla el transporte o la
+     respuesta no contiene MiniSEED utilizable, se reintenta mediante GET FDSN
+     por estación y grupo de ubicación/canales.
+   - Se respetan los códigos SEED de tres caracteres y las ubicaciones exactas;
+     las ubicaciones vacías se representan como "--" en consultas FDSN.
+   - El ciclo registra cuántas trazas llegaron por POST y cuántas por GET.
+
+2. Verificación independiente de disponibilidad
+   - Ante ciclos sin muestras, se consulta FDSN Availability en una ventana de
+     los últimos 30 minutos (primer ciclo vacío y luego cada cuatro ciclos).
+   - El resultado diferencia cobertura ausente, cobertura reportada sin descarga
+     de MiniSEED y errores de transporte/decodificación.
+   - La falta de datos nunca se presenta como ausencia de actividad sísmica.
+
+3. Diagnóstico real desde el despliegue
+   - Nuevo endpoint GET /api/diagnostics/acquisition.
+   - Comprueba versiones de Station, DataSelect y Availability; estado del
+     inventario/monitor SeedLink; disponibilidad reciente; puerto TCP SeedLink;
+     y una descarga real de MiniSEED con conteo de trazas y muestras.
+   - Nuevo botón "Probar muestras reales" en Detrás del sistema. La prueba se
+     ejecuta desde Render, donde corre el backend, no desde el navegador local.
+
+4. Interfaz y claridad
+   - El mensaje vacío del panel de eventos cambia a "Sin eventos candidatos
+     todavía" para evitar confundir falta de detecciones con falta de vigilancia.
+   - Los detalles de adquisición permanecen ocultos en el modo normal y se
+     muestran al activar Detrás del sistema.
+
+VALIDACIÓN
+
+- 59 pruebas automatizadas superadas.
+- app.py, magnitude.py y csn_wphase.py compilan correctamente.
+- static/app.js supera node --check.
+- Pruebas locales de /api/ready, /api/health, /api/settings/defaults,
+  /api/monitor/config y carga de la interfaz responden HTTP 200.
+- No se pudo ejecutar desde este entorno una descarga MiniSEED real al CSN:
+  el entorno de construcción no tiene resolución DNS externa. La prueba de
+  adquisición incluida debe ejecutarse desde Render para determinar el estado
+  real del acceso del servicio desplegado.
+
+IMPORTANTE
+
+Esta versión incorpora recuperación y diagnóstico adicionales; no se afirma que
+SeedLink o DataSelect estén operativos en el despliegue hasta que la prueba real
+muestre trazas y muestras MiniSEED. Las magnitudes y localizaciones siguen siendo
+experimentales y no constituyen alertas oficiales.

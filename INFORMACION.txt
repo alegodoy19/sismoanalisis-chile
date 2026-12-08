@@ -111,7 +111,9 @@ obspy>=1.5.2,<1.6
 #
 # ENDPOINTS
 # - GET /api/ready: estado local del backend.
-# - GET /api/health/sources: conectividad de servicios FDSN.
+# - GET /api/health/sources: conectividad de servicios FDSN y prueba TCP SeedLink.
+# - GET /api/diagnostics/acquisition: prueba real de Availability y descarga MiniSEED
+#   desde el servidor desplegado; separa conectividad, cobertura y lectura de trazas.
 # - GET /api/monitor/config: configuracion efectiva del motor.
 # - GET /api/magnitude/wphase/status: diagnostico del catalogo W-phase.
 # - GET /api/stations: inventario manual de estaciones.

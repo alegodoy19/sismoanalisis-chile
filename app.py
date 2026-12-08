@@ -1248,6 +1248,7 @@ AUTO_REGION = {
 MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "64"))
 MAX_EVENT_STATIONS = int(os.getenv("MAX_EVENT_STATIONS", "64"))
 MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "48"))
+FDSN_GET_FALLBACK_STATIONS_PER_BATCH = max(2, min(8, int(os.getenv("FDSN_GET_FALLBACK_STATIONS_PER_BATCH", "3"))))
 FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
 FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "180"))
 FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "60"))
@@ -1725,6 +1726,152 @@ def discover_live_stations(progress=None, region: dict[str, float] | None = None
     if progress:
         progress(f"Red preparada: {len(stream_stations)} estaciones seleccionadas de {len(filtered)} disponibles.")
     return stream_stations, meta
+
+
+@app.get("/api/diagnostics/acquisition")
+def acquisition_diagnostics():
+    """Run a real, bounded CSN waveform acquisition test from the deployed server.
+
+    This endpoint is intentionally separate from Render's lightweight readiness
+    check. It checks the public station/SeedLink status pages, FDSN availability,
+    and an actual MiniSEED DataSelect download.
+    """
+    now = datetime.now(timezone.utc)
+    result: dict[str, Any] = {
+        "ok": False, "checkedAtUTC": iso_utc(now),
+        "services": {}, "network": {}, "availability": {},
+        "dataSelect": {"ok": False, "traceCount": 0, "sampleCount": 0, "traces": [], "errors": []},
+        "seedlink": {"ok": False, "host": SEEDLINK_HOST, "port": SEEDLINK_PORT,
+                     "note": "La prueba TCP no acredita que se reciban paquetes SeedLink."},
+    }
+    # The station and SeedLink monitor endpoints are independent evidence.
+    for key, url in (("station", f"{CSN_BASE}/station/1/version"),
+                     ("dataselect", f"{CSN_BASE}/dataselect/1/version"),
+                     ("availability", f"{CSN_BASE}/availability/1/version")):
+        try:
+            response = requests.get(url, timeout=(3, 8), headers={"User-Agent": "SismoAnalisisChile/diagnostic"})
+            result["services"][key] = {
+                "ok": response.status_code == 200, "httpStatus": response.status_code,
+                "version": response.text.strip()[:80] if response.status_code == 200 else None,
+                "error": None if response.status_code == 200 else f"HTTP {response.status_code}: {(response.text or '')[:120]}",
+            }
+        except requests.RequestException as exc:
+            result["services"][key] = {"ok": False, "httpStatus": None, "version": None, "error": str(exc)[:180]}
+    try:
+        with socket.create_connection((SEEDLINK_HOST, SEEDLINK_PORT), timeout=2.5):
+            result["seedlink"].update({"ok": True, "message": "Puerto TCP accesible; falta confirmar recepción de trazas."})
+    except OSError as exc:
+        result["seedlink"]["error"] = str(exc)[:180]
+
+    try:
+        stations, meta = discover_live_stations(region=AUTO_REGION, station_limit=6)
+        result["network"] = {
+            "ok": len(stations) >= 2, "inventoryCandidates": int(meta.get("inventoryStations", len(stations))),
+            "activeInMonitor": int(meta.get("activeStationsInMonitor", 0)),
+            "selected": [{"id": f"{row['network']}.{row['station']}",
+                          "status": row.get("status"), "latencySeconds": row.get("latencySeconds"),
+                          "channels": [c.get("channel") for c in row.get("channels", [])]}
+                         for row in stations],
+            "error": None if len(stations) >= 2 else "El inventario no entregó al menos dos estaciones compatibles.",
+        }
+    except Exception as exc:
+        result["network"] = {"ok": False, "error": f"Descubrimiento: {exc.__class__.__name__}: {str(exc)[:180]}"}
+        return result
+
+    # Query the last 30 minutes in Availability first. This tells us whether the
+    # archive has records at all, independently of the DataSelect download.
+    availability_start = (now - timedelta(minutes=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    availability_end = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    result["availability"] = _query_fdsn_availability(stations, availability_start, availability_end, timeout=(4, 14))
+
+    # If the archive reports a recent end time, probe that exact available edge.
+    # Otherwise test a conservative 3–5 minute delayed window, never old records.
+    latest_text = result["availability"].get("latestEndUTC")
+    latest_epoch = None
+    if latest_text:
+        try:
+            latest_epoch = parse_utc(latest_text).timestamp()
+        except Exception:
+            latest_epoch = None
+    now_epoch = now.timestamp()
+    if latest_epoch is not None and 0 <= now_epoch - latest_epoch <= 900:
+        probe_end_epoch = min(latest_epoch, now_epoch - 30)
+    else:
+        probe_end_epoch = now_epoch - 180
+    probe_start_epoch = probe_end_epoch - 120
+    start_iso = datetime.fromtimestamp(probe_start_epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    end_iso = datetime.fromtimestamp(probe_end_epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    batches = _build_fdsn_bulk_batches(stations, start_iso, end_iso, stations_per_batch=6)
+    payloads: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for batch in batches:
+        try:
+            response = requests.post(
+                DATASELECT_URL, data=batch["body"],
+                headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/diagnostic"},
+                timeout=(4, 20),
+            )
+            if response.status_code == 204 or not response.content:
+                fallback, fallback_errors = _fetch_fdsn_get_fallback(
+                    batch.get("stationSelections", []), start_iso, end_iso, timeout=(4, 14)
+                )
+                payloads.extend(fallback)
+                errors.extend(fallback_errors)
+            elif response.status_code >= 400:
+                errors.append({"station": ",".join(batch.get("stationIds", [])),
+                               "message": f"POST DataSelect HTTP {response.status_code}: {(response.text or '')[:140]}"})
+                fallback, fallback_errors = _fetch_fdsn_get_fallback(
+                    batch.get("stationSelections", []), start_iso, end_iso, timeout=(4, 14)
+                )
+                payloads.extend(fallback)
+                errors.extend(fallback_errors)
+            else:
+                payloads.append({"raw": response.content, "httpStatus": response.status_code,
+                                 "station": ",".join(batch.get("stationIds", [])), "source": "POST por lotes"})
+        except requests.RequestException as exc:
+            errors.append({"station": ",".join(batch.get("stationIds", [])), "message": f"POST DataSelect: {str(exc)[:140]}"})
+            fallback, fallback_errors = _fetch_fdsn_get_fallback(
+                batch.get("stationSelections", []), start_iso, end_iso, timeout=(4, 14)
+            )
+            payloads.extend(fallback)
+            errors.extend(fallback_errors)
+
+    try:
+        from obspy import read
+        traces: list[dict[str, Any]] = []
+        sample_count = 0
+        parse_errors: list[str] = []
+        for item in payloads:
+            try:
+                stream = read(io.BytesIO(item["raw"]), format="MSEED")
+                for trace in stream:
+                    npts = int(getattr(trace.stats, "npts", len(getattr(trace, "data", []))))
+                    if npts <= 0:
+                        continue
+                    sample_count += npts
+                    traces.append({
+                        "id": f"{trace.stats.network}.{trace.stats.station}.{trace.stats.location or '--'}.{trace.stats.channel}",
+                        "samples": npts, "sampleRateHz": float(trace.stats.sampling_rate),
+                        "startUTC": iso_utc(trace.stats.starttime), "endUTC": iso_utc(trace.stats.endtime),
+                        "source": item.get("source", ""),
+                    })
+            except Exception as exc:
+                parse_errors.append(f"{item.get('source', 'MiniSEED')}: {str(exc)[:140]}")
+        result["dataSelect"] = {
+            "ok": bool(traces), "httpPayloads": len(payloads),
+            "traceCount": len(traces), "sampleCount": sample_count,
+            "window": {"start": start_iso, "end": end_iso},
+            "traces": traces[:20], "errors": (errors + [{"station": "MiniSEED", "message": m} for m in parse_errors])[:20],
+            "message": ("Se recibieron muestras MiniSEED reales." if traces else
+                        "DataSelect no entregó MiniSEED interpretable en la ventana probada."),
+        }
+    except Exception as exc:
+        result["dataSelect"] = {
+            "ok": False, "traceCount": 0, "sampleCount": 0, "traces": [],
+            "errors": (errors + [{"station": "ObsPy", "message": str(exc)[:180]}])[:20],
+        }
+    result["ok"] = bool(result["dataSelect"].get("ok"))
+    return result
 
 
 def _station_separation_km(a: dict[str, Any], b: dict[str, Any]) -> float:
@@ -2230,32 +2377,167 @@ def merge_waveform_buffer(existing: dict[str, Any] | None, data: np.ndarray,
     return merged
 
 
+def _station_channel_groups(station: dict[str, Any]) -> list[dict[str, Any]]:
+    """Group exact channel codes by location for safe single-station FDSN GETs."""
+    groups: dict[str, list[str]] = {}
+    for channel in station.get("channels", []):
+        code = str(channel.get("channel", "")).strip().upper()
+        if len(code) != 3 or not code.isalnum():
+            continue
+        location = str(channel.get("location", "")).strip()
+        groups.setdefault(location, [])
+        if code not in groups[location]:
+            groups[location].append(code)
+    return [
+        {"location": location, "channels": sorted(codes)}
+        for location, codes in sorted(groups.items(), key=lambda item: (item[0] != "", item[0]))
+        if codes
+    ]
+
+
 def _build_fdsn_bulk_batches(
     stations: list[dict[str, Any]], start_iso: str, end_iso: str,
     stations_per_batch: int = 8,
 ) -> list[dict[str, Any]]:
-    """Build bounded FDSN POST requests to avoid one oversized all-network query."""
+    """Build bounded FDSN POST requests and retain station metadata for GET fallback."""
     size = max(1, min(16, int(stations_per_batch)))
     batches: list[dict[str, Any]] = []
     for offset in range(0, len(stations), size):
         station_group = stations[offset:offset + size]
         lines: list[str] = []
         ids: list[str] = []
+        selected: list[dict[str, Any]] = []
         for station in station_group:
             net = str(station.get("network", "")).strip()
             sta = str(station.get("station", "")).strip()
-            if not net or not sta:
+            groups = _station_channel_groups(station)
+            if not net or not sta or not groups:
                 continue
             ids.append(f"{net}.{sta}")
-            for channel in station.get("channels", []):
-                code = str(channel.get("channel", "")).strip().upper()
-                if len(code) != 3:
-                    continue
-                location = str(channel.get("location", "")).strip() or "--"
-                lines.append(f"{net} {sta} {location} {code} {start_iso} {end_iso}")
+            selected.append(station)
+            for group in groups:
+                location = group["location"] or "--"
+                for code in group["channels"]:
+                    lines.append(f"{net} {sta} {location} {code} {start_iso} {end_iso}")
         if lines:
-            batches.append({"stationIds": ids, "lines": lines, "body": "\n".join(lines)})
+            batches.append({
+                "stationIds": ids, "stationSelections": selected,
+                "lines": lines, "body": "\n".join(lines) + "\n",
+            })
     return batches
+
+
+def _select_fdsn_get_fallback_stations(stations: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
+    """Bound redundant GET traffic while preferring the freshest SeedLink stations."""
+    cap = max(2, min(8, int(limit or FDSN_GET_FALLBACK_STATIONS_PER_BATCH)))
+    return sorted(
+        stations,
+        key=lambda row: (
+            row.get("status") != "activo",
+            float(row.get("latencySeconds") if row.get("latencySeconds") is not None else 999999),
+            str(row.get("network", "")), str(row.get("station", "")),
+        ),
+    )[:cap]
+
+
+def _fetch_fdsn_get_fallback(
+    stations: list[dict[str, Any]], start_iso: str, end_iso: str,
+    timeout: tuple[int, int] = (5, 22),
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Retry an empty/unsupported bulk request as exact per-station GET requests.
+
+    The official FDSN service supports both GET and POST. Some gateways/proxies
+    handle a small GET selection more reliably than a multi-line POST.
+    """
+    payloads: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for station in stations:
+        network = str(station.get("network", "")).strip()
+        station_code = str(station.get("station", "")).strip()
+        if not network or not station_code:
+            continue
+        for group in _station_channel_groups(station):
+            params = {
+                "network": network, "station": station_code,
+                "location": group["location"] or "--",
+                "channel": ",".join(group["channels"]),
+                "starttime": start_iso, "endtime": end_iso,
+                "nodata": "204",
+            }
+            try:
+                response = requests.get(
+                    DATASELECT_URL, params=params, timeout=timeout,
+                    headers={"User-Agent": "SismoAnalisisChile/monitor"},
+                )
+                if response.status_code == 204 or not response.content:
+                    continue
+                if response.status_code >= 400:
+                    errors.append({
+                        "station": f"{network}.{station_code}",
+                        "message": f"GET FDSN HTTP {response.status_code}: {(response.text or '')[:140]}",
+                    })
+                    continue
+                payloads.append({
+                    "raw": response.content, "httpStatus": response.status_code,
+                    "station": f"{network}.{station_code}", "source": "GET individual",
+                })
+            except requests.RequestException as exc:
+                errors.append({"station": f"{network}.{station_code}", "message": f"GET FDSN: {str(exc)[:150]}"})
+    return payloads, errors
+
+
+def _parse_fdsn_availability(text: str) -> list[dict[str, str]]:
+    """Parse FDSN availability text rows without assuming a fixed header language."""
+    spans: list[dict[str, str]] = []
+    date_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip().lstrip("#").strip()
+        if not line:
+            continue
+        fields = [part.strip() for part in line.split("|")] if "|" in line else line.split()
+        dates = [part for part in fields if date_pattern.match(part)]
+        if len(dates) < 2:
+            continue
+        spans.append({
+            "network": fields[0] if len(fields) > 0 else "",
+            "station": fields[1] if len(fields) > 1 else "",
+            "location": fields[2] if len(fields) > 2 else "",
+            "channel": fields[3] if len(fields) > 3 else "",
+            "start": dates[-2], "end": dates[-1],
+        })
+    return spans
+
+
+def _query_fdsn_availability(
+    stations: list[dict[str, Any]], start_iso: str, end_iso: str,
+    timeout: tuple[int, int] = (5, 18),
+) -> dict[str, Any]:
+    """Ask the CSN availability service whether MiniSEED records exist for a window."""
+    batches = _build_fdsn_bulk_batches(stations, start_iso, end_iso, stations_per_batch=16)
+    lines = [line for batch in batches for line in batch["lines"]]
+    if not lines:
+        return {"ok": False, "httpStatus": None, "spanCount": 0, "error": "No hay canales válidos para consultar disponibilidad."}
+    body = "format=text\n" + "\n".join(lines) + "\n"
+    try:
+        response = requests.post(
+            AVAILABILITY_URL, data=body,
+            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
+            timeout=timeout,
+        )
+        if response.status_code == 204 or not response.content:
+            return {"ok": True, "httpStatus": response.status_code, "spanCount": 0, "spans": [],
+                    "message": "Availability no reportó segmentos en el intervalo consultado."}
+        if response.status_code >= 400:
+            return {"ok": False, "httpStatus": response.status_code, "spanCount": 0,
+                    "error": f"Availability HTTP {response.status_code}: {(response.text or '')[:180]}"}
+        spans = _parse_fdsn_availability(response.text)
+        latest = max((row["end"] for row in spans), default=None)
+        return {"ok": True, "httpStatus": response.status_code, "spanCount": len(spans),
+                "latestEndUTC": latest, "spans": spans[:20],
+                "message": "Availability encontró segmentos recientes." if spans else
+                           "Availability respondió, pero el formato no contenía intervalos reconocibles."}
+    except requests.RequestException as exc:
+        return {"ok": False, "httpStatus": None, "spanCount": 0, "error": f"Availability: {str(exc)[:180]}"}
 
 
 def _next_fdsn_adaptive_delay(current_delay: int, configured_delay: int,
@@ -3397,9 +3679,9 @@ class _AutomaticMonitorWorker:
         self._emit_telemetry_if_due(packet_end)
 
     def _run_fdsn_fallback(self):
-        # Use stations whose SeedLink monitor shows recent feed activity first.
-        # The live monitor is not proof of FDSN archive availability, but it is a
-        # stronger starting point than polling silent inventory stations.
+        # SeedLink status is a useful station-priority hint, not proof that its
+        # waveform archive is populated. Keep a fallback pool when live metadata
+        # is insufficient, but always report which path actually delivered data.
         live_stations = [row for row in self.stations if row.get("status") == "activo"]
         source_stations = live_stations if len(live_stations) >= 2 else self.stations
         stations = _even_station_sample(source_stations, self.settings["maxFdsnStations"])
@@ -3410,19 +3692,27 @@ class _AutomaticMonitorWorker:
         configured_delay = max(30, int(self.settings["fdsnDelaySeconds"]))
         effective_delay = max(30, configured_delay)
         success_streak = 0
+        empty_cycles_since_availability = 0
+        last_availability: dict[str, Any] | None = None
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
-                   "message": (f"Respaldo FDSN automático: {len(stations)} estaciones en lotes de 8, "
+                   "message": (f"Respaldo FDSN automático: {len(stations)} estaciones; POST por lotes con GET individual alternativo, "
                                f"ventanas de {self.settings['fdsnWindowSeconds']} s cada "
                                f"{self.settings['fdsnPollIntervalSeconds']} s. "
-                               f"Retardo inicial del archivo: {effective_delay} s; se ajustará si el archivo publica con demora. "
-                               "No es transmisión continua."),
+                               f"Retardo inicial del archivo: {effective_delay} s. "
+                               "La recepción solo se considera operativa cuando llegan muestras MiniSEED."),
                    "server": "CSN FDSN DataSelect"})
         from obspy import read, UTCDateTime
+
+        def parse_payload(payload: dict[str, Any], start_iso: str, end_iso: str):
+            stream = read(io.BytesIO(payload["raw"]), format="MSEED")
+            stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso),
+                        pad=False, nearest_sample=False)
+            return [trace for trace in stream
+                    if getattr(trace.stats, "npts", len(getattr(trace, "data", []))) > 0
+                    and np.asarray(getattr(trace, "data", [])).size > 0]
+
         while not self.stop_event.is_set():
             cycle_start = time.monotonic()
-            # SeedLink and the public station monitor can be several seconds ahead
-            # of the FDSN waveform archive. Poll an older, overlapping archive
-            # window and adapt its lag when DataSelect reports HTTP 204/empty data.
             end_dt = datetime.now(timezone.utc).timestamp() - effective_delay
             start_dt = end_dt - self.settings["fdsnWindowSeconds"]
             start_iso = datetime.fromtimestamp(start_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -3434,21 +3724,40 @@ class _AutomaticMonitorWorker:
             empty_batches = 0
             empty_batch_details: list[dict[str, Any]] = []
             batch_errors: list[dict[str, Any]] = []
+            source_trace_counts: dict[str, int] = {"POST por lotes": 0, "GET individual": 0}
 
             def fetch_batch(batch: dict[str, Any]):
-                # Separate HTTP calls keep a failure in one group from discarding
-                # the other groups' waveform data. At most four requests run at once.
-                response = requests.post(
-                    DATASELECT_URL,
-                    data=batch["body"],
-                    headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
-                    timeout=(5, 42),
-                )
-                if response.status_code == 204 or not response.content:
-                    return batch, b"", response.status_code
-                if response.status_code >= 400:
-                    raise RuntimeError(f"FDSN HTTP {response.status_code}: {response.text[:160]}")
-                return batch, response.content, response.status_code
+                payloads: list[dict[str, Any]] = []
+                local_errors: list[dict[str, str]] = []
+                http_status: int | None = None
+                post_error: str | None = None
+                try:
+                    response = requests.post(
+                        DATASELECT_URL, data=batch["body"],
+                        headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
+                        timeout=(5, 42),
+                    )
+                    http_status = response.status_code
+                    if response.status_code < 400 and response.content:
+                        payloads.append({"raw": response.content, "httpStatus": response.status_code,
+                                         "station": ",".join(batch.get("stationIds", [])), "source": "POST por lotes"})
+                    elif response.status_code >= 400:
+                        post_error = f"POST FDSN HTTP {response.status_code}: {(response.text or '')[:150]}"
+                except requests.RequestException as exc:
+                    post_error = f"POST FDSN: {str(exc)[:150]}"
+                # Do not rely on a single transport shape. The CSN service supports
+                # both FDSN GET and POST; retry empty/failed batch requests as exact
+                # station + location + channel queries.
+                if not payloads:
+                    fallback_stations = _select_fdsn_get_fallback_stations(batch.get("stationSelections", []))
+                    fallback, fallback_errors = _fetch_fdsn_get_fallback(
+                        fallback_stations, start_iso, end_iso, timeout=(5, 22)
+                    )
+                    payloads.extend(fallback)
+                    local_errors.extend(fallback_errors)
+                if post_error:
+                    local_errors.append({"station": ",".join(batch.get("stationIds", [])), "message": post_error})
+                return batch, payloads, http_status, local_errors
 
             if not batches:
                 self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
@@ -3461,78 +3770,120 @@ class _AutomaticMonitorWorker:
                             break
                         batch = futures[future]
                         try:
-                            _, raw, http_status = future.result()
-                            if not raw:
+                            _, payloads, http_status, local_errors = future.result()
+                            batch_errors.extend({"stations": [row.get("station", "")], "message": row.get("message", "")}
+                                                for row in local_errors if row.get("message"))
+                            batch_trace_count = 0
+                            parse_failures: list[str] = []
+                            for payload in payloads:
+                                try:
+                                    valid_traces = parse_payload(payload, start_iso, end_iso)
+                                    for trace in valid_traces:
+                                        if self.stop_event.is_set():
+                                            break
+                                        self._process_trace(trace)
+                                        trace_count += 1
+                                        batch_trace_count += 1
+                                        source_name = str(payload.get("source", "POST por lotes"))
+                                        source_trace_counts[source_name] = source_trace_counts.get(source_name, 0) + 1
+                                        station_data.add(f"{trace.stats.network}.{trace.stats.station}")
+                                except Exception as exc:
+                                    parse_failures.append(f"{payload.get('source', 'MiniSEED')}: {str(exc)[:150]}")
+                            # A 200 response can still be an HTML/text gateway body
+                            # or a MiniSEED window with no usable records. In that
+                            # case try the alternate GET path once before declaring
+                            # the batch empty.
+                            if batch_trace_count == 0 and payloads and not self.stop_event.is_set():
+                                fallback_stations = _select_fdsn_get_fallback_stations(batch.get("stationSelections", []))
+                                fallback, fallback_errors = _fetch_fdsn_get_fallback(
+                                    fallback_stations, start_iso, end_iso, timeout=(5, 22)
+                                )
+                                for item in fallback:
+                                    try:
+                                        for trace in parse_payload(item, start_iso, end_iso):
+                                            if self.stop_event.is_set():
+                                                break
+                                            self._process_trace(trace)
+                                            trace_count += 1
+                                            batch_trace_count += 1
+                                            source_name = str(item.get("source", "GET individual"))
+                                            source_trace_counts[source_name] = source_trace_counts.get(source_name, 0) + 1
+                                            station_data.add(f"{trace.stats.network}.{trace.stats.station}")
+                                    except Exception as exc:
+                                        parse_failures.append(f"{item.get('source', 'GET')}: {str(exc)[:150]}")
+                                batch_errors.extend({"stations": [row.get("station", "")], "message": row.get("message", "")}
+                                                    for row in fallback_errors if row.get("message"))
+                            if batch_trace_count:
+                                successful_batches += 1
+                            else:
                                 empty_batches += 1
                                 if len(empty_batch_details) < 8:
                                     empty_batch_details.append({
                                         "stations": batch.get("stationIds", [])[:8],
-                                        "httpStatus": http_status,
+                                        "postHttpStatus": http_status,
+                                        "getAttempts": sum(len(_station_channel_groups(row)) for row in _select_fdsn_get_fallback_stations(batch.get("stationSelections", []))),
+                                        "reason": "; ".join(parse_failures[:2]) or "POST y GET no devolvieron muestras MiniSEED",
                                     })
-                                continue
-                            stream = read(io.BytesIO(raw), format="MSEED")
-                            stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso),
-                                        pad=False, nearest_sample=False)
-                            valid_traces = [trace for trace in stream
-                                            if getattr(trace.stats, "npts", len(getattr(trace, "data", []))) > 0
-                                            and np.asarray(getattr(trace, "data", [])).size > 0]
-                            if not valid_traces:
-                                empty_batches += 1
-                                if len(empty_batch_details) < 8:
-                                    empty_batch_details.append({
-                                        "stations": batch.get("stationIds", [])[:8],
-                                        "httpStatus": http_status,
-                                        "reason": "MiniSEED sin muestras dentro de la ventana solicitada",
-                                    })
-                                continue
-                            successful_batches += 1
-                            for trace in valid_traces:
-                                if self.stop_event.is_set():
-                                    break
-                                self._process_trace(trace)
-                                trace_count += 1
-                                station_data.add(f"{trace.stats.network}.{trace.stats.station}")
                         except Exception as exc:
                             batch_errors.append({
                                 "stations": batch.get("stationIds", [])[:8],
-                                "message": str(exc)[:200],
+                                "message": f"Error de adquisición FDSN: {str(exc)[:200]}",
                             })
 
                 if self.stop_event.is_set():
                     break
                 next_delay = effective_delay
+                availability_diagnostic = None
                 if trace_count:
                     status = "partial" if batch_errors else "ok"
-                    message = (f"{trace_count} trazas recibidas desde {len(station_data)} estaciones "
-                               f"({successful_batches}/{len(batches)} lotes con muestras; retardo de archivo {effective_delay} s).")
+                    message = (f"{trace_count} trazas MiniSEED recibidas desde {len(station_data)} estaciones "
+                               f"({successful_batches}/{len(batches)} lotes con muestras; retardo {effective_delay} s; "
+                               f"POST {source_trace_counts.get('POST por lotes', 0)} / GET {source_trace_counts.get('GET individual', 0)} trazas).")
                     if batch_errors:
-                        message += f" {len(batch_errors)} lotes fallaron; los lotes restantes se conservaron."
+                        message += f" {len(batch_errors)} intentos alternativos fallaron; se conservaron los datos recibidos."
                     success_streak += 1
+                    empty_cycles_since_availability = 0
                     next_delay = _next_fdsn_adaptive_delay(
                         effective_delay, configured_delay, has_data=True, success_streak=success_streak
                     )
                     if next_delay < effective_delay:
                         success_streak = 0
-                        message += f" Se reduce gradualmente el retardo de consulta a {next_delay} s."
+                        message += f" Se reduce gradualmente el retardo a {next_delay} s."
                 elif batch_errors:
                     status = "error"
                     success_streak = 0
-                    message = f"Ningún lote entregó trazas; {len(batch_errors)} lotes devolvieron error."
+                    empty_cycles_since_availability += 1
+                    message = f"Ningún lote entregó trazas; {len(batch_errors)} errores de transporte/decodificación. Revisa el diagnóstico FDSN."
                 else:
                     status = "sin_datos"
                     success_streak = 0
+                    empty_cycles_since_availability += 1
                     next_delay = _next_fdsn_adaptive_delay(
                         effective_delay, configured_delay, has_data=False, success_streak=0
                     )
+                    # Availability distinguishes an empty archive interval from
+                    # a DataSelect request/response problem. Avoid probing it on
+                    # every minute to keep the free service lightweight.
+                    if empty_cycles_since_availability == 1 or empty_cycles_since_availability % 4 == 0:
+                        avail_start = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        avail_end = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                        last_availability = _query_fdsn_availability(stations[:24], avail_start, avail_end, timeout=(5, 18))
+                    availability_diagnostic = last_availability
                     if next_delay > effective_delay:
-                        message = (f"DataSelect no entregó muestras para la ventana UTC consultada "
-                                   f"(retardo aplicado: {effective_delay} s; {empty_batches}/{len(batches)} lotes vacíos). "
-                                   f"Se amplía automáticamente el retardo del archivo a {next_delay} s y se reintentará; "
-                                   "esto no significa que no haya ocurrido un sismo.")
+                        message = (f"DataSelect no entregó muestras en la ventana UTC (retardo {effective_delay} s; "
+                                   f"{empty_batches}/{len(batches)} lotes vacíos). Se reintentará con {next_delay} s; "
+                                   "esto no equivale a ausencia de actividad sísmica.")
                     else:
-                        message = (f"DataSelect no entregó muestras ni siquiera con un retardo de archivo de "
-                                   f"{effective_delay} s. Se mantiene la reconexión y se informa falta de datos del archivo; "
-                                   "no equivale a ausencia de actividad sísmica.")
+                        message = (f"DataSelect POST y GET no entregaron MiniSEED con un retardo de {effective_delay} s. "
+                                   "La disponibilidad FDSN se consulta por separado; la falta de muestras no confirma ausencia de sismos.")
+                    if availability_diagnostic:
+                        if availability_diagnostic.get("spanCount", 0) > 0:
+                            message += (f" Availability reporta {availability_diagnostic['spanCount']} segmentos en los últimos 30 min; "
+                                        f"último extremo: {availability_diagnostic.get('latestEndUTC') or 'sin fecha'}.")
+                        elif availability_diagnostic.get("ok"):
+                            message += " Availability tampoco reporta segmentos en los últimos 30 min."
+                        else:
+                            message += f" Availability no pudo comprobarse: {availability_diagnostic.get('error', 'error desconocido')}."
                 self.emit({
                     "type": "cycle", "status": status,
                     "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
@@ -3540,7 +3891,8 @@ class _AutomaticMonitorWorker:
                     "stationsWithData": len(station_data),
                     "successfulBatches": successful_batches, "totalBatches": len(batches),
                     "emptyBatches": empty_batches, "emptyBatchDetails": empty_batch_details,
-                    "batchErrors": batch_errors[:8],
+                    "batchErrors": batch_errors[:12], "availability": availability_diagnostic,
+                    "sourceTraceCounts": source_trace_counts,
                     "window": {"start": start_iso, "end": end_iso},
                     "archiveDelaySeconds": effective_delay,
                     "nextArchiveDelaySeconds": next_delay,

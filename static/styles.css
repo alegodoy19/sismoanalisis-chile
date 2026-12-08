@@ -795,6 +795,11 @@ body.debug-mode .dashboard-rail{grid-template-rows:minmax(220px,1.05fr) minmax(1
 .debug-console{margin:12px 0;padding:14px;background:#0f202c;border:1px solid #294452;border-radius:12px;color:#dce8eb;box-shadow:0 8px 22px rgba(0,0,0,.12)}
 .debug-source-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0;padding:10px;background:#132a37;border:1px solid #294653;border-radius:8px}
 .debug-source-status{display:flex;flex-wrap:wrap;gap:6px;font-size:8px;color:#a8bac1;line-height:1.5}
+.debug-source-actions{display:flex;flex-wrap:wrap;gap:7px;flex-shrink:0}
+.debug-acquisition-status{margin:-2px 0 12px;padding:10px 12px;border:1px solid #294653;border-radius:8px;background:#10232e;color:#a8bac1;font-size:10px;line-height:1.55}
+.debug-acquisition-status p{margin:8px 0 0;color:#d4e2e7}
+body[data-theme="light"] .debug-acquisition-status{background:#fff;border-color:#dce6ea;color:#596f79}
+body[data-theme="light"] .debug-acquisition-status p{color:#314a55}
 .debug-source-pill{padding:4px 7px;border-radius:5px;font:600 7px var(--mono);letter-spacing:.04em}
 .debug-source-pill.ok{background:#173e35;color:#8fe0bf}
 .debug-source-pill.fail{background:#442d2c;color:#f0a59b}

@@ -99,7 +99,8 @@ class MonitorObservabilityTests(unittest.TestCase):
         fake_obspy.UTCDateTime = lambda value: value
         with patch.dict("sys.modules", {"obspy": fake_obspy}):
             with patch("app.requests.post", return_value=EmptyResponse()):
-                worker._run_fdsn_fallback()
+                with patch("app.requests.get", return_value=EmptyResponse()):
+                    worker._run_fdsn_fallback()
 
         messages = []
         while not output.empty():
@@ -109,8 +110,75 @@ class MonitorObservabilityTests(unittest.TestCase):
         self.assertEqual(cycles[0]["status"], "sin_datos")
         self.assertEqual(cycles[0]["archiveDelaySeconds"], 60)
         self.assertEqual(cycles[0]["nextArchiveDelaySeconds"], 90)
-        self.assertIn("no significa que no haya ocurrido un sismo", cycles[0]["message"])
+        self.assertIn("no equivale a ausencia de actividad sísmica", cycles[0]["message"])
         self.assertGreater(cycles[0]["emptyBatches"], 0)
+
+    def test_fdsn_empty_post_is_retried_as_get_and_processes_returned_traces(self):
+        class StopAfterOneCycle:
+            def __init__(self):
+                self.stopped = False
+            def is_set(self):
+                return self.stopped
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        class FakeStats:
+            network = "CX"
+            station = "AAA"
+            location = "00"
+            channel = "HHZ"
+            npts = 100
+            sampling_rate = 10.0
+            starttime = "2026-12-08T00:00:00Z"
+            endtime = "2026-12-08T00:00:09.9Z"
+
+        class FakeTrace:
+            stats = FakeStats()
+            data = [1.0] * 100
+
+        class FakeStream(list):
+            def trim(self, **_kwargs):
+                return self
+
+        output = queue.Queue()
+        worker = _AutomaticMonitorWorker(output, settings={
+            "seedlinkEnabled": False, "fdsnPollIntervalSeconds": 60,
+            "fdsnWindowSeconds": 180, "fdsnDelaySeconds": 60,
+        })
+        worker.stations = [self._station("AAA"), self._station("BBB")]
+        worker.stop_event = StopAfterOneCycle()
+        processed = []
+        worker._process_trace = lambda trace: processed.append(trace)
+
+        class EmptyResponse:
+            status_code = 204
+            content = b""
+            text = ""
+
+        class DataResponse:
+            status_code = 200
+            content = b"fake-miniSEED"
+            text = ""
+
+        fake_obspy = types.ModuleType("obspy")
+        fake_obspy.read = lambda *args, **kwargs: FakeStream([FakeTrace()])
+        fake_obspy.UTCDateTime = lambda value: value
+        with patch.dict("sys.modules", {"obspy": fake_obspy}):
+            with patch("app.requests.post", return_value=EmptyResponse()):
+                with patch("app.requests.get", return_value=DataResponse()):
+                    worker._run_fdsn_fallback()
+
+        cycles = []
+        while not output.empty():
+            message = output.get_nowait()
+            if message.get("type") == "cycle":
+                cycles.append(message)
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0]["status"], "ok")
+        self.assertEqual(cycles[0]["traceCount"], 2)
+        self.assertEqual(len(processed), 2)
+        self.assertEqual(cycles[0]["sourceTraceCounts"]["GET individual"], 2)
 
 
 if __name__ == "__main__":
