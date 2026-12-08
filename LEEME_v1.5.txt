@@ -1,0 +1,25 @@
+SISMOANÁLISIS CHILE v1.5 — INSTALACIÓN
+
+1. Descomprime el ZIP.
+2. Sube/sustituye los archivos del proyecto conservando las carpetas y rutas.
+3. Confirma los cambios en GitHub para que Render ejecute el despliegue automático.
+4. Cuando termine el despliegue, abre la aplicación y recarga con Ctrl+F5.
+5. Inicia el monitor. En el modo normal, espera un evento que supere la asociación
+   física; activa “Detrás del sistema” solo para revisar el diagnóstico.
+
+CAMBIOS IMPORTANTES
+- Una asociación P que supere los controles muestra enseguida un epicentro
+  horizontal preliminar. TauP refina después; la profundidad P-only se fija a
+  10 km y NO es una medición.
+- La magnitud puede seguir pendiente mientras llegan más muestras o no existe
+  amplitud válida. No se inventa un valor.
+- La etiqueta “SEÑAL EN VIVO” significa que llegan paquetes SeedLink.
+  “ARCHIVO FDSN · RETRASADO” significa que se usa descarga de ventanas archivadas,
+  no un flujo continuo como el de un sistema de alerta temprana.
+
+IMPORTANTE
+Las pruebas automatizadas son sintéticas/locales. No prueban que Render reciba
+paquetes SeedLink del CSN ni certifican detección real. El plan de Render no se
+ha cambiado; no se ha activado ningún servicio de pago.
+
+Ver CAMBIOS_v1.5.txt e INFORMACION.txt para conocer los cambios, límites y fuentes.

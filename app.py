@@ -37,6 +37,7 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 
 from magnitude import estimate_ml, estimate_brune_mw, aggregate_brune_results, wood_anderson_amplitude_mm, select_magnitude_branch, select_preferred_magnitude
 from csn_wphase import lookup_csn_mww
+from pyocto_engine import associate_with_pyocto, engine_status as seismic_engine_status, PyOctoUnavailable
 
 
 class ChannelSelection(BaseModel):
@@ -247,6 +248,21 @@ def health_sources():
         "dataselect_service": DATASELECT_URL,
         "availability_service": AVAILABILITY_URL,
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+
+
+@app.get("/api/diagnostics/engines")
+def diagnostics_engines():
+    """Report actual installed scientific backends; does not infer availability."""
+    status = seismic_engine_status()
+    pipeline_ready = bool(status.get("pipelineReady"))
+    return {
+        "ok": pipeline_ready,
+        "pipelineReady": pipeline_ready,
+        "associationStopped": not bool(status.get("association", {}).get("available")),
+        "pipeline": status.get("automaticPipeline"),
+        "engines": status,
+        "utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
     }
 
 
@@ -535,9 +551,11 @@ def detect_recent_candidate(
             candidates.append((float(peak_ratio), when, refined))
     if not candidates:
         return None
-    # Prefer the strongest onset in the recent interval; network association
-    # then determines whether it is coherent with other stations.
-    peak_ratio, when, refined = max(candidates, key=lambda item: item[1])
+    # The first credible onset is the useful arrival pick. Selecting the latest
+    # trigger repeatedly drifts toward coda/noise and makes network moveout incoherent.
+    # Keep the earliest onset; the network associator, not trigger strength alone,
+    # decides whether it belongs to an event.
+    peak_ratio, when, refined = min(candidates, key=lambda item: item[1])
     return {
         "phase": phase,
         "time": iso_utc(when),
@@ -1063,18 +1081,21 @@ def locate_solution(picks: list[PickInput], model_name: str, initial_guess: dict
     obs_min = min(row["time"] for row in observations)
 
     def coarse_seed():
-        # The automatic network association has already searched a source grid
-        # using P arrival times. Reuse that independent seed for the fixed-depth
-        # TauP refinement rather than starting a second, less-informed search.
-        if fixed_depth and isinstance(initial_guess, dict):
+        # PyOcto has already associated picks and estimated a regional source.
+        # Reuse its coordinates/origin/depth for BOTH fixed- and free-depth TauP
+        # refinements; otherwise the locator needlessly repeats a large national
+        # grid search before it can begin the actual inversion.
+        if isinstance(initial_guess, dict):
             try:
                 guess_lat = float(initial_guess["latitudeSeed"])
                 guess_lon = float(initial_guess["longitudeSeed"])
                 guess_origin = parse_utc(str(initial_guess["originTimeSeed"])).timestamp()
+                guess_depth = fixed_depth_km if fixed_depth else float(initial_guess.get("depthSeed", 30.0))
+                guess_depth = min(300.0, max(1.0, float(guess_depth)))
                 if (lat_bounds[0] <= guess_lat <= lat_bounds[1]
                         and lon_bounds[0] <= guess_lon <= lon_bounds[1]
-                        and math.isfinite(guess_origin)):
-                    return (0.0, guess_lat, guess_lon, fixed_depth_km, guess_origin)
+                        and math.isfinite(guess_origin) and math.isfinite(guess_depth)):
+                    return (0.0, guess_lat, guess_lon, guess_depth, guess_origin)
             except (KeyError, TypeError, ValueError, OverflowError):
                 pass
         # Search the national/regional source area at useful spatial resolution.
@@ -1278,9 +1299,9 @@ AUTO_REGION = {
     "minlongitude": float(os.getenv("AUTO_MIN_LON", "-115")),
     "maxlongitude": float(os.getenv("AUTO_MAX_LON", "-65")),
 }
-MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "64"))
-MAX_EVENT_STATIONS = int(os.getenv("MAX_EVENT_STATIONS", "64"))
-MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "48"))
+MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "32"))
+MAX_EVENT_STATIONS = int(os.getenv("MAX_EVENT_STATIONS", "32"))
+MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "24"))
 FDSN_GET_FALLBACK_STATIONS_PER_BATCH = max(2, min(8, int(os.getenv("FDSN_GET_FALLBACK_STATIONS_PER_BATCH", "3"))))
 FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
 FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "180"))
@@ -1291,8 +1312,8 @@ FDSN_ADAPTIVE_DELAY_STEP_SECONDS = max(15, int(os.getenv("FDSN_ADAPTIVE_DELAY_ST
 DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
     "region": {"minlatitude": -60.0, "maxlatitude": -15.0, "minlongitude": -115.0, "maxlongitude": -65.0},
     "seedlinkEnabled": SEEDLINK_ENABLED,
-    "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 64),
-    "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 48),
+    "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 32),
+    "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 24),
     "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
     "fdsnWindowSeconds": max(180, FDSN_WINDOW_SECONDS),
     "fdsnDelaySeconds": max(60, FDSN_DATA_DELAY_SECONDS),
@@ -1327,7 +1348,7 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("Los límites geográficos no forman una región válida.")
 
     integer_ranges = {
-        "maxSeedLinkStations": (2, 64), "maxFdsnStations": (2, 48),
+        "maxSeedLinkStations": (2, 32), "maxFdsnStations": (2, 24),
         "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 300),
         "fdsnDelaySeconds": (5, 300), "associationWindowSeconds": (120, 1500),
     }
@@ -2104,20 +2125,38 @@ def _associate_p_arrivals_grid(
 
 
 def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, Any] | None:
-    """Build an explicitly low-confidence P-only horizontal solution from a tight grid cluster."""
+    """Build an explicitly provisional horizontal solution from an associator seed.
+
+    The historical helper name is retained for compatibility with old tests;
+    the association may now come from PyOcto rather than the former grid.
+    Depth stays constrained until the TauP inversion validates observed phases.
+    """
     try:
-        picks = association["picks"]
+        picks = list(association.get("picks") or [])
+        p_picks = [row for row in picks if str(row.get("phase", "P")).upper() == "P"]
+        s_picks = [row for row in picks if str(row.get("phase", "")).upper() == "S"]
         required = int(association.get("requiredStations", 5) or 5)
-        if (len(picks) < max(5, required)
-                or int(association.get("stations", len(picks))) < required
-                or float(association.get("originSpreadRmsSeconds", 999)) > 3.5):
+        p_station_keys = {
+            (str(row.get("network", "")), str(row.get("station", ""))) for row in p_picks
+        }
+        p_station_keys.discard(("", ""))
+        station_count = int(association.get("stations", len(p_station_keys)) or 0)
+        max_allowed_rms = 6.0 if association.get("engine") == "pyocto" else 3.5
+        if (len(p_station_keys) < max(5, required)
+                or station_count < required
+                or float(association.get("originSpreadRmsSeconds", 999)) > max_allowed_rms):
             return None
         latitude = float(association["latitudeSeed"])
         longitude = float(association["longitudeSeed"])
         origin_time = str(association["originTimeSeed"])
         station_geometry = []
         azimuths = []
-        for pick in picks:
+        seen_stations = set()
+        for pick in p_picks:
+            key = (str(pick.get("network", "")), str(pick.get("station", "")))
+            if key in seen_stations:
+                continue
+            seen_stations.add(key)
             slat, slon = float(pick["latitude"]), float(pick["longitude"])
             distance = _haversine_km(latitude, longitude, slat, slon)
             dlon = math.radians(slon - longitude)
@@ -2127,7 +2166,7 @@ def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, 
             azimuth = (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
             azimuths.append(azimuth)
             station_geometry.append({
-                "network": pick["network"], "station": pick["station"],
+                "network": key[0], "station": key[1],
                 "distanceKm": round(distance, 1), "azimuthDeg": round(azimuth, 1),
                 "elevationM": round(float(pick.get("elevation", 0) or 0), 1),
             })
@@ -2135,23 +2174,27 @@ def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, 
         circular = azimuths + ([azimuths[0] + 360.0] if azimuths else [])
         gap = max((circular[i + 1] - circular[i] for i in range(len(circular) - 1)), default=360.0)
         rms = float(association["originSpreadRmsSeconds"])
+        is_pyocto = association.get("engine") == "pyocto"
+        method = str(association.get("method") or ("PyOcto" if is_pyocto else "malla P-only"))
         return {
             "latitude": round(latitude, 3), "longitude": round(longitude, 3),
             "depthKm": 10.0, "depthConstrained": True, "depthConstraintKm": 10.0,
-            "depthConstraintReason": "Profundidad fijada a 10 km: solo se dispone de fases P observadas; no es una profundidad calculada.",
+            "depthConstraintReason": "Profundidad provisional fijada a 10 km hasta que TauP valide la inversión; no es una profundidad medida.",
             "originTime": origin_time, "rmsSeconds": round(rms, 3),
             "azimuthalGapDeg": round(gap, 1),
-            "quality": "Solución horizontal preliminar P-only · velocidad cortical promedio · baja confianza",
-            "lowConfidence": True, "model": "malla P-only", "travelTimeEngine": association.get("method"),
-            "usedPicks": len(picks), "usedStations": len(picks), "picksP": len(picks), "picksS": 0,
+            "quality": "Epicentro horizontal preliminar PyOcto · requiere refinamiento TauP" if is_pyocto else "Solución horizontal preliminar P-only · velocidad cortical promedio · baja confianza",
+            "lowConfidence": True, "model": "PyOcto regional 0D (semilla)" if is_pyocto else "malla P-only",
+            "travelTimeEngine": method,
+            "usedPicks": len(p_picks) + len(s_picks), "usedStations": len(p_station_keys),
+            "picksP": len(p_picks), "picksS": len(s_picks),
             "stationGeometry": station_geometry, "conditionNumber": None,
             "depthAtSearchBoundary": False, "uncertainty": {
                 "horizontalKm": None, "depthKm": None,
-                "note": "No hay covarianza estadística. La coordenada es una semilla de malla y requiere refinamiento con modelo regional y fases adicionales.",
+                "note": "La semilla de asociación no sustituye la inversión hipocentral con un modelo regional 1D y revisión de residuales.",
             },
             "residuals": [], "converged": True,
-            "message": "Hipótesis de origen P coherente en malla; no equivale a una solución hipocentral oficial.",
-            "warning": "Epicentro horizontal aproximado con velocidad cortical promedio; profundidad fijada a 10 km. Requiere revisión y fases adicionales.",
+            "message": "Asociación preliminar de red aceptada; no equivale a una solución hipocentral oficial.",
+            "warning": "Epicentro preliminar. La profundidad de 10 km está fijada provisionalmente y requiere refinamiento TauP; no es una medición.",
         }
     except Exception:
         return None
@@ -2385,12 +2428,131 @@ class _AutoNetworkAssociator:
             self._publish_network_candidate(best_cluster, recent)
         self._try_solve()
 
+    def _publish_preliminary_grid_event(self, association: dict[str, Any]) -> str | None:
+        """Publish a fast, explicitly provisional P-only epicentre before TauP refinement.
+
+        This keeps the operator from staring at a station cloud while a slower
+        inversion runs. The solution is a coarse grid estimate with fixed depth,
+        not a confirmed hypocentre or an official magnitude.
+        """
+        solution = _solution_from_p_grid_association(association)
+        if not solution:
+            return None
+        picks = list(association.get("picks") or [])
+        if not picks:
+            return None
+        first_arrival_epoch = min(parse_utc(row["time"]).timestamp() for row in picks if row.get("phase") == "P")
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        first_arrival = datetime.fromtimestamp(first_arrival_epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        latitude, longitude = float(solution["latitude"]), float(solution["longitude"])
+        event = {
+            "id": f"SC-P-{int(first_arrival_epoch)}-{latitude:+.2f}-{longitude:+.2f}",
+            "detectedAt": now_iso,
+            "firstArrival": first_arrival,
+            "status": "preliminar_baja_confianza",
+            "stationCount": int(association.get("stations", len(picks))),
+            "pickCount": len(picks),
+            "minimumStations": int(association.get("requiredStations", self.min_stations)),
+            "maximumStations": self.max_stations,
+            "solution": solution,
+            "picks": picks,
+            "pCount": len({(row.get("network"), row.get("station")) for row in picks if str(row.get("phase", "P")).upper() == "P"}),
+            "sCount": len({(row.get("network"), row.get("station")) for row in picks if str(row.get("phase", "")).upper() == "S"}),
+            "associationMethod": association.get("method", "malla P-only"),
+            "locationRefinement": {
+                "status": "running",
+                "message": "Epicentro horizontal preliminar obtenido por asociación de red. Refinamiento TauP en segundo plano; profundidad fijada provisionalmente a 10 km, no medida.",
+            },
+            "magnitude": {
+                "status": "awaiting_refinement", "threshold": self.magnitude_switch_threshold,
+                "branch": "pendiente", "ML": None, "Mw": None, "Mww": None,
+                "preferred": None,
+                "message": "Epicentro preliminar disponible. La magnitud se calculará después de validar la localización y las amplitudes instrumentales.",
+            },
+            "reviewStatus": "Hipótesis automática preliminar de baja confianza. Profundidad fijada provisionalmente a 10 km; requiere refinamiento y revisión.",
+            "magnitudeEligibility": "preliminary_fixed_depth",
+            "locationConfidence": "low",
+        }
+        chosen_id = event["id"]
+        updated = False
+        publish_event = True
+        start_magnitude = True
+        with self._lock:
+            selected_ids = {(row.get("network"), row.get("station")) for row in picks}
+            # Reuse a matching event regardless of whether its first refinement
+            # has finished. A completed event stays visible instead of being
+            # replaced by a fresh coarse-grid marker every eight seconds.
+            for index, previous in enumerate(self.events):
+                try:
+                    previous_first = parse_utc(previous.get("firstArrival")).timestamp()
+                except Exception:
+                    continue
+                previous_ids = {
+                    (row.get("network"), row.get("station"))
+                    for row in previous.get("picks", []) if row.get("phase") == "P"
+                }
+                overlap = len(selected_ids & previous_ids)
+                if abs(previous_first - first_arrival_epoch) <= 90.0 and overlap >= max(3, self.min_stations // 2):
+                    chosen_id = str(previous.get("id"))
+                    event["id"] = chosen_id
+                    if previous.get("locationRefinement", {}).get("status") in {"completed", "fixed_depth", "preliminary"}:
+                        # Keep the refined solution while allowing a better solve
+                        # from the expanded pick set to update it in the background.
+                        publish_event = False
+                        start_magnitude = False
+                    else:
+                        event["updatedFrom"] = previous.get("detectedAt")
+                        self.events[index] = event
+                        updated = True
+                    break
+            else:
+                self.events.append(event)
+                self.events = self.events[-50:]
+        if publish_event:
+            self.emit({"type": "event", "event": event, "updated": updated})
+        # Start the first magnitude pass from the already available P windows.
+        # It runs independently of TauP refinement; if a refined event arrives
+        # while this pass is active, _start_event_magnitude queues that revision.
+        if start_magnitude and self.magnitude_callback:
+            try:
+                self.magnitude_callback(event)
+            except Exception as exc:
+                self.emit({"type": "magnitude", "eventId": chosen_id,
+                           "magnitude": {"status": "error", "ML": None, "Mw": None, "Mww": None,
+                                         "preferred": None, "message": f"No se pudo iniciar el cálculo preliminar de magnitud: {str(exc)[:140]}"}})
+        return chosen_id
+
+    def _update_preliminary_location_status(self, event_id: str | None, diagnostic: dict[str, Any]):
+        if not event_id:
+            return
+        updated_event = None
+        with self._lock:
+            for event in self.events:
+                if event.get("id") == event_id:
+                    current_status = event.get("locationRefinement", {}).get("status")
+                    if current_status in {"completed", "fixed_depth", "preliminary"}:
+                        return
+                    status = "grid_only" if diagnostic.get("status") in {"sin_solucion", "debil"} else "running"
+                    event["locationRefinement"] = {
+                        "status": status,
+                        "message": diagnostic.get("message", "El refinamiento no produjo una solución adicional; se conserva la localización preliminar de la asociación."),
+                    }
+                    event["locationAttempt"] = diagnostic
+                    if status == "grid_only":
+                        event["reviewStatus"] = "Se conserva el epicentro horizontal preliminar de la asociación. Profundidad fijada a 10 km; no es una profundidad medida."
+                    updated_event = dict(event)
+                    break
+        if updated_event:
+            self.emit({"type": "event", "event": updated_event, "updated": True})
+
     def _schedule_solve(self):
-        """Run one association after a short quiet period instead of once per trace."""
+        """Schedule a bounded association pass without starving under continuous picks."""
         with self._solve_timer_lock:
-            if self._solve_timer is not None:
-                self._solve_timer.cancel()
-            self._solve_timer = threading.Timer(0.8, self._try_solve, kwargs={"force": True})
+            if self._solve_timer is not None and self._solve_timer.is_alive():
+                return
+            # _try_solve applies an 8-second throttle itself. Do not cancel/restart
+            # this timer for every incoming pick; a busy network must still be solved.
+            self._solve_timer = threading.Timer(1.0, self._try_solve)
             self._solve_timer.daemon = True
             self._solve_timer.start()
 
@@ -2406,45 +2568,64 @@ class _AutoNetworkAssociator:
                 self.last_attempt = now
 
         p_association = None
+        preliminary_event_id = None
+        association_engine = "pyocto"
         if self.min_stations >= 5:
-            p_association = _associate_p_arrivals_grid(
-                recent, min_stations=self.min_stations, minimum_ratio=self.minimum_candidate_ratio,
-                origin_window_seconds=12.0,
-            )
+            try:
+                p_association, engine_diag = associate_with_pyocto(
+                    recent, min_stations=self.min_stations,
+                    minimum_ratio=self.minimum_candidate_ratio,
+                )
+            except PyOctoUnavailable as exc:
+                # Fail closed: do not silently publish events from the old
+                # home-grown grid if the external scientific engine is absent.
+                self.emit({
+                    "type": "association", "status": "engine_unavailable", "engine": "PyOcto",
+                    "stations": 0, "minimum": self.min_stations,
+                    "message": f"El motor PyOcto no está disponible; la asociación automática queda detenida para evitar resultados del motor antiguo. Detalle: {str(exc)[:180]}",
+                })
+                return
+            except Exception as exc:
+                self.emit({
+                    "type": "association", "status": "engine_error", "engine": "PyOcto",
+                    "stations": 0, "minimum": self.min_stations,
+                    "message": f"PyOcto falló durante la asociación: {str(exc)[:220]}. No se promocionará la malla de respaldo como resultado equivalente.",
+                })
+                return
+
             if not p_association:
                 raw_keys = {(p.get("network"), p.get("station")) for p in recent if p.get("phase") == "P"}
                 eligible_keys = self._eligible_p_station_keys(recent)
-                required_support = max(self.min_stations, int(math.ceil(len(eligible_keys) * 0.30)))
+                regional_required = int(engine_diag.get("requiredStations", self.min_stations))
+                message = engine_diag.get("message") or (
+                    f"{len(raw_keys)} estaciones generaron candidatos P; {len(eligible_keys)} superan "
+                    f"la relación STA/LTA. PyOcto aún no encuentra una asociación en una región con "
+                    f"{regional_required} estaciones como mínimo."
+                )
                 self.emit({
-                    "type": "association", "status": "collecting", "stations": 0,
-                    "minimum": required_support, "maximum": self.max_stations,
+                    "type": "association", "status": "collecting", "engine": association_engine,
+                    "stations": 0, "minimum": regional_required, "maximum": self.max_stations,
                     "picks": len(recent), "rawStations": len(eligible_keys),
-                    "candidateStations": len(raw_keys),
-                    "message": (
-                        f"{len(raw_keys)} estaciones han generado candidatos P; {len(eligible_keys)} "
-                        "superan la relación STA/LTA mínima. Todavía no existe una secuencia de tiempos "
-                        f"de llegada compatible con un mismo origen. Se necesitan {required_support} "
-                        "estaciones coherentes (mínimo absoluto y al menos el 30 % de las candidatas válidas)."
-                    ),
+                    "candidateStations": len(raw_keys), "engineDiagnostics": engine_diag,
+                    "message": message,
                 })
                 return
             p_cluster = p_association["picks"]
             self.emit({
-                "type": "association", "status": "coherent",
+                "type": "association", "status": "coherent", "engine": p_association.get("engine", association_engine),
                 "stations": p_association["stations"],
                 "minimum": p_association["requiredStations"],
                 "maximum": self.max_stations,
                 "rawStations": p_association["eligibleStations"],
                 "picks": len(p_cluster),
                 "message": (
-                    f"Origen común encontrado: {p_association['stations']} de "
+                    f"PyOcto encontró un origen regional: {p_association['stations']} de "
                     f"{p_association['eligibleStations']} estaciones candidatas "
                     f"({p_association['supportRatio'] * 100:.0f} %); "
-                    f"RMS de tiempos de origen {p_association['originSpreadRmsSeconds']:.2f} s. "
-                    "Iniciando localización."
+                    f"RMS de residuales {p_association['originSpreadRmsSeconds']:.2f} s. "
+                    "TauP iasp91 intentará refinar la ubicación."
                 ),
             })
-            self._publish_network_candidate(p_cluster, recent, p_association)
         else:
             p_cluster = self._best_p_cluster(recent)
 
@@ -2452,17 +2633,30 @@ class _AutoNetworkAssociator:
             return
 
         selected: list[dict[str, Any]] = []
-        for p_pick in sorted(p_cluster, key=lambda row: row["time"]):
+        # In the public PyOcto path, trust only its event assignments. The
+        # legacy low-station branch is retained for internal compatibility
+        # tests and may still pair observed S picks from the same short window.
+        s_pick_pool = p_cluster if p_association else recent
+        for p_pick in sorted(
+            (row for row in p_cluster if str(row.get("phase", "P")).upper() == "P"),
+            key=lambda row: row["time"],
+        ):
             selected.append(p_pick)
             p_time = parse_utc(p_pick["time"]).timestamp()
+            # Use only S arrivals that PyOcto explicitly assigned to this
+            # same event. Pulling a high-ratio S trigger from the raw network
+            # window can attach coda/noise or a different earthquake to this P.
             matching_s = [
-                row for row in recent
-                if row.get("phase") == "S"
+                row for row in s_pick_pool
+                if str(row.get("phase", "")).upper() == "S"
                 and (row["network"], row["station"]) == (p_pick["network"], p_pick["station"])
                 and 0.8 <= parse_utc(row["time"]).timestamp() - p_time <= 180.0
             ]
             if matching_s:
-                selected.append(max(matching_s, key=lambda row: float(row.get("candidateRatio", row.get("score", 0)) or 0)))
+                selected.append(min(
+                    matching_s,
+                    key=lambda row: parse_utc(row["time"]).timestamp() - p_time,
+                ))
 
         station_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in selected:
@@ -2499,8 +2693,16 @@ class _AutoNetworkAssociator:
                 self.attempted.clear()
             self.attempted.add(signature)
             self.last_attempt = now
+        # Publish only after the full pick set passes the solve gates and the
+        # signature is new. This prevents duplicate preliminary markers on every
+        # subsequent association refresh.
+        if p_association:
+            preliminary_event_id = self._publish_preliminary_grid_event(p_association)
+            if preliminary_event_id is None:
+                self._publish_network_candidate(p_cluster, recent, p_association)
         diagnostic = {
             "status": "localizando",
+            "engine": p_association.get("engine", association_engine) if p_association else "manual",
             "stations": len(station_rows), "picks": len(selected),
             "minimum": int((p_association or {}).get("requiredStations", self.min_stations)),
             "maximum": self.max_stations,
@@ -2527,12 +2729,14 @@ class _AutoNetworkAssociator:
         self.emit({"type": "association", **diagnostic})
         thread = threading.Thread(
             target=self._solve_cluster,
-            args=(selected, len(station_rows), p_association),
+            args=(selected, len(station_rows), p_association, preliminary_event_id),
             name="sismo-auto-location", daemon=True,
         )
         thread.start()
 
-    def _solve_cluster(self, selected: list[dict[str, Any]], station_count: int, p_association: dict[str, Any] | None = None):
+    def _solve_cluster(self, selected: list[dict[str, Any]], station_count: int,
+                       p_association: dict[str, Any] | None = None,
+                       preliminary_event_id: str | None = None):
         try:
             solver_picks = [PickInput(
                 network=p["network"], station=p["station"], latitude=p["latitude"],
@@ -2547,17 +2751,20 @@ class _AutoNetworkAssociator:
             except Exception as exc:
                 detail = getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__
                 solution = None
-                if p_association and p_association.get("stations", 0) >= self.min_stations and p_association.get("originSpreadRmsSeconds", 999) <= 3.5:
+                if p_association and p_association.get("stations", 0) >= self.min_stations and p_association.get("originSpreadRmsSeconds", 999) <= (6.0 if p_association.get("engine") == "pyocto" else 3.5):
                     solution = _solution_from_p_grid_association(p_association)
                 if solution is None:
                     diagnostic = {
                         "status": "sin_solucion",
-                        "message": str(detail)[:180],
+                        "message": f"Refinamiento TauP no disponible: {str(detail)[:150]}. Se conserva la ubicación preliminar de baja confianza generada por el asociador.",
                         "stations": station_count,
                         "picks": len(selected),
                     }
                     self.emit({"type": "association", **diagnostic})
-                    # A solver exception must not erase or strand the network alert.
+                    self._update_preliminary_location_status(preliminary_event_id, diagnostic)
+                    if preliminary_event_id:
+                        return
+                    # Compatibility path for sessions that did not produce a P-grid solution.
                     selected_ids = {(p["network"], p["station"]) for p in selected}
                     with self._lock:
                         for candidate in self.events:
@@ -2598,7 +2805,7 @@ class _AutoNetworkAssociator:
             )
             if (not accepted and p_association
                     and p_association.get("stations", 0) >= self.min_stations
-                    and p_association.get("originSpreadRmsSeconds", 999) <= 3.5):
+                    and p_association.get("originSpreadRmsSeconds", 999) <= (6.0 if p_association.get("engine") == "pyocto" else 3.5)):
                 grid_solution = _solution_from_p_grid_association(p_association)
                 if grid_solution and self.min_stations <= grid_solution.get("usedStations", 0) <= self.max_stations:
                     solution = grid_solution
@@ -2625,6 +2832,9 @@ class _AutoNetworkAssociator:
                     "depthConstrained": solution.get("depthConstrained", False),
                 }
                 self.emit({"type": "association", **diagnostic})
+                self._update_preliminary_location_status(preliminary_event_id, diagnostic)
+                if preliminary_event_id:
+                    return
                 selected_ids = {(p["network"], p["station"]) for p in selected}
                 with self._lock:
                     for candidate in self.events:
@@ -2643,10 +2853,15 @@ class _AutoNetworkAssociator:
             detected_event = None
             with self._lock:
                 duplicate_index = None
+                if preliminary_event_id:
+                    duplicate_index = next((i for i, row in enumerate(self.events)
+                                            if row.get("id") == preliminary_event_id), None)
                 selected_station_ids = {(p["network"], p["station"]) for p in selected}
                 selected_first_arrival = min(parse_utc(p["time"]).timestamp() for p in selected if p.get("phase") == "P")
                 candidate_index = None
                 for index, old in enumerate(self.events):
+                    if preliminary_event_id and old.get("id") == preliminary_event_id:
+                        continue
                     if old.get("status") == "network_candidate":
                         old_ids = {(x.get("network"), x.get("station")) for x in old.get("stationLocations", [])}
                         try:
@@ -2673,7 +2888,7 @@ class _AutoNetworkAssociator:
                         break
 
                 event = {
-                    "id": f"SC-{int(origin_ts)}-{lat:+.2f}-{lon:+.2f}",
+                    "id": preliminary_event_id or f"SC-{int(origin_ts)}-{lat:+.2f}-{lon:+.2f}",
                     "detectedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
                     "status": "preliminar" if robust_quality else "preliminar_baja_confianza",
                     "stationCount": solution.get("usedStations", station_count),
@@ -2682,6 +2897,11 @@ class _AutoNetworkAssociator:
                     "maximumStations": self.max_stations,
                     "solution": solution,
                     "picks": selected,
+                    "locationRefinement": {
+                        "status": "completed" if robust_quality else ("fixed_depth" if fixed_depth_preliminary else "preliminary"),
+                        "message": ("Refinamiento de localización completado con modelo de tiempos de viaje." if robust_quality
+                                    else "Se dispone de un epicentro preliminar. Revisar RMS, geometría y profundidad antes de interpretar."),
+                    },
                     "magnitude": {
                         "status": "processing", "threshold": self.magnitude_switch_threshold,
                         "branch": "por determinar", "ML": None, "Mw": None, "Mww": None,
@@ -2699,7 +2919,13 @@ class _AutoNetworkAssociator:
                                               else ("preliminary_fixed_depth" if fixed_depth_preliminary else "network_solution")),
                     "locationConfidence": "low" if not robust_quality else "provisional",
                 }
-                if candidate_index is not None:
+                if preliminary_event_id and duplicate_index is not None:
+                    previous_preliminary = self.events[duplicate_index]
+                    event["id"] = previous_preliminary["id"]
+                    event["associatedPreliminary"] = True
+                    event["updateOf"] = previous_preliminary.get("detectedAt")
+                    self.events[duplicate_index] = event
+                elif candidate_index is not None:
                     previous_candidate = self.events[candidate_index]
                     event["id"] = previous_candidate["id"]
                     event["associatedCandidate"] = True
@@ -3063,6 +3289,7 @@ class _AutomaticMonitorWorker:
         self.thread: threading.Thread | None = None
         self.stations: list[dict[str, Any]] = []
         self.station_map: dict[tuple[str, str], dict[str, Any]] = {}
+        self.trace_debug_station_keys: set[tuple[str, str]] = set()
         self.buffers: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         self.buffer_lock = threading.RLock()
         self.magnitude_active: set[str] = set()
@@ -3185,6 +3412,8 @@ class _AutomaticMonitorWorker:
             "latencySeconds": s["latencySeconds"],
         } for s in self.stations]
         self.station_map = {(s["network"], s["station"]): s for s in self.stations}
+        trace_stations = _even_station_sample(self.stations, min(8, len(self.stations)))
+        self.trace_debug_station_keys = {(s["network"], s["station"]) for s in trace_stations}
         # The calculation maximum is automatic: use every station discovered for this session,
         # capped only by the server resource ceiling. It is not a user-selected station count.
         self.max_stations = max(self.min_stations, min(MAX_EVENT_STATIONS, len(self.stations)))
@@ -3315,7 +3544,7 @@ class _AutomaticMonitorWorker:
         client_thread = threading.Thread(target=run_client, name="sismo-seedlink-receiver", daemon=True)
         client_thread.start()
         started = time.monotonic()
-        no_data_timeout = max(25.0, float(os.getenv("SEEDLINK_NO_DATA_TIMEOUT_SECONDS", "40")))
+        no_data_timeout = max(8.0, float(os.getenv("SEEDLINK_NO_DATA_TIMEOUT_SECONDS", "12")))
         while not self.stop_event.is_set():
             if run_error:
                 raise RuntimeError(f"El receptor SeedLink terminó con error: {str(run_error[0])[:160]}")
@@ -3425,32 +3654,21 @@ class _AutomaticMonitorWorker:
     def _magnitude_worker(self, event_id: str, event: dict[str, Any]):
         current = event
         try:
-            # Wait for predicted S windows to arrive in the rolling buffers. The
-            # first pass is allowed a longer window; two bounded retries follow
-            # if FDSN/SeedLink or StationXML are still catching up.
+            # Do not wait for the last predicted S wave across the whole country:
+            # that can postpone even a P-window ML estimate for several minutes.
+            # The first pass waits only for the latest observed P window (+8 s).
+            # Missing S-window samples are skipped and the existing bounded retry
+            # mechanism re-evaluates the event as more waveform arrives.
             try:
-                from obspy.taup import TauPyModel
-                solution = current.get("solution") or {}
-                origin_ts = parse_utc(solution.get("originTime")).timestamp()
-                depth_km = float(solution.get("depthKm", 10.0))
-                taup = TauPyModel("iasp91")
-                expected_s_ends = []
-                for pick in current.get("picks", []):
-                    if str(pick.get("phase", "")).upper() != "P":
-                        continue
-                    meta = self.station_map.get((str(pick.get("network", "")), str(pick.get("station", ""))))
-                    if not meta:
-                        continue
-                    predicted_s = _predict_s_arrival_epoch(
-                        taup, origin_ts, depth_km, float(solution["latitude"]), float(solution["longitude"]),
-                        float(meta["latitude"]), float(meta["longitude"]),
-                    )
-                    if predicted_s is not None:
-                        expected_s_ends.append(predicted_s + 16.5)
-                ready_epoch = max(expected_s_ends) if expected_s_ends else time.time() + 25.0
-                wait_seconds = max(0.0, min(180.0, ready_epoch - time.time()))
+                p_window_ends = [
+                    parse_utc(pick["time"]).timestamp() + 8.0
+                    for pick in current.get("picks", [])
+                    if str(pick.get("phase", "")).upper() == "P" and pick.get("time")
+                ]
+                latest_p_end = max(p_window_ends) if p_window_ends else time.time()
+                wait_seconds = max(0.0, min(8.0, latest_p_end - time.time()))
             except Exception:
-                wait_seconds = 25.0
+                wait_seconds = 2.0
             if self.stop_event.wait(wait_seconds):
                 return
             while not self.stop_event.is_set():
@@ -4127,19 +4345,29 @@ class _AutomaticMonitorWorker:
             self._emit_telemetry_if_due(packet_end)
             return
         sr = float(trace.stats.sampling_rate)
-        # Keep the long rolling archive in float32 to fit more stations/channels
-        # within the free web-service memory budget. Processing snapshots are
-        # promoted to float64 immediately before filtering and inversion.
+        # Keep a short rolling archive in float32. The detector copies only its
+        # newest 90 seconds; magnitude calculations can inspect the five-minute window.
         data = np.asarray(trace.data, dtype=np.float32)
         start_ts = _time_epoch(trace.stats.starttime)
         with self.buffer_lock:
             self.buffers[key] = merge_waveform_buffer(
                 self.buffers.get(key), data, start_ts, trace.stats.starttime, sr,
-                max_history_seconds=720.0,
+                max_history_seconds=300.0,
             )
             current = self.buffers[key]
-            current_data = np.asarray(current["data"], dtype=np.float64).copy()
-            current_start = current["start"]
+            buffered = current["data"]
+            # The full 5-minute buffer remains available for magnitude work, but
+            # the continuous detector only copies/filters the newest 90 seconds.
+            analysis_limit = max(int(sr * 90.0), int(sr * 10.0))
+            analysis_count = min(len(buffered), analysis_limit)
+            offset_samples = len(buffered) - analysis_count
+            current_data = np.asarray(buffered[offset_samples:], dtype=np.float64).copy()
+            analysis_start_epoch = _time_epoch(current["start"]) + (offset_samples / sr)
+            try:
+                from obspy import UTCDateTime
+                current_start = UTCDateTime(analysis_start_epoch)
+            except Exception:
+                current_start = datetime.fromtimestamp(analysis_start_epoch, timezone.utc)
         now = time.time()
         self.active_station_last_seen[(net, sta)] = now
         comp = cha[-1:].upper()
@@ -4160,7 +4388,7 @@ class _AutomaticMonitorWorker:
                     phase = "P" if comp == "Z" else "S"
                     self.detector_evaluations += 1
                     candidate = detect_recent_candidate(
-                        analysis_trace, phase, recent_seconds=(240.0 if phase == "S" else 150.0),
+                        analysis_trace, phase, recent_seconds=(85.0 if phase == "S" else 80.0),
                         sta_seconds=self.settings["staSeconds"], lta_seconds=self.settings["ltaSeconds"],
                         trigger_on=self.settings["triggerOn"], trigger_off=self.settings["triggerOff"],
                     )
@@ -4190,18 +4418,22 @@ class _AutomaticMonitorWorker:
                             "message": self.last_processing_error,
                         })
 
-        if now - self.last_trace_emit.get(key, 0) >= 8:
+        if ((net, sta) in self.trace_debug_station_keys and now - self.last_trace_emit.get(key, 0) >= 15):
             self.last_trace_emit[key] = now
-            samples = downsample(current_data, max_points=260)
-            peak = float(np.nanmax(np.abs(current_data))) if len(current_data) else 0.0
+            plot_count = min(len(current_data), max(int(sr * 45.0), 1))
+            plot_offset = len(current_data) - plot_count
+            plot_data = current_data[plot_offset:]
+            plot_start = current_start + (plot_offset / sr)
+            samples = downsample(plot_data, max_points=180)
+            peak = float(np.nanmax(np.abs(plot_data))) if len(plot_data) else 0.0
             filtered_samples = []
             ratio_samples = []
             ratio_peak = 0.0
             try:
                 from obspy.signal.trigger import classic_sta_lta
-                plot_trace = Trace(data=current_data.copy(), header={
+                plot_trace = Trace(data=plot_data.copy(), header={
                     "network": net, "station": sta, "location": loc, "channel": cha,
-                    "sampling_rate": sr, "starttime": current_start,
+                    "sampling_rate": sr, "starttime": plot_start,
                 })
                 plot_trace.detrend("demean")
                 plot_trace.detrend("linear")
@@ -4221,7 +4453,7 @@ class _AutomaticMonitorWorker:
             except Exception:
                 pass
             self.emit({"type": "trace", "network": net, "station": sta, "channel": cha,
-                       "start": iso_utc(current_start), "end": iso_utc(trace.stats.endtime),
+                       "start": iso_utc(plot_start), "end": iso_utc(trace.stats.endtime),
                        "sampleRate": sr, "samples": samples, "filteredSamples": filtered_samples,
                        "ratioSamples": ratio_samples, "ratioPeak": ratio_peak,
                        "triggerOn": self.settings["triggerOn"], "triggerOff": self.settings["triggerOff"],

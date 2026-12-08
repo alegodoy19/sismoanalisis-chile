@@ -17,9 +17,13 @@ services:
       - key: SEEDLINK_ENABLED
         value: "true"
       - key: MAX_SEEDLINK_STATIONS
-        value: "64"
+        value: "32"
+      - key: MAX_EVENT_STATIONS
+        value: "32"
       - key: MAX_FDSN_FALLBACK_STATIONS
-        value: "48"
+        value: "24"
+      - key: SEEDLINK_NO_DATA_TIMEOUT_SECONDS
+        value: "12"
       - key: FDSN_POLL_INTERVAL
         value: "60"
       - key: FDSN_WINDOW_SECONDS
@@ -30,3 +34,21 @@ services:
         value: "300"
       - key: FDSN_ADAPTIVE_DELAY_STEP_SECONDS
         value: "30"
+      - key: PYOCTO_REGION_RADIUS_KM
+        value: "350"
+      - key: PYOCTO_MAX_REGIONS
+        value: "5"
+      - key: PYOCTO_PICK_WINDOW_SECONDS
+        value: "300"
+      - key: PYOCTO_PICK_MATCH_TOLERANCE
+        value: "5.0"
+      - key: PYOCTO_RETRIGGER_DEDUP_SECONDS
+        value: "8"
+      - key: PYOCTO_P_VELOCITY_KMS
+        value: "6.2"
+      - key: PYOCTO_S_VELOCITY_KMS
+        value: "3.55"
+      - key: PYOCTO_VELOCITY_TOLERANCE_SECONDS
+        value: "6.0"
+      - key: PYOCTO_MAX_DEPTH_KM
+        value: "700"

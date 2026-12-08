@@ -140,7 +140,9 @@ class PhysicalPAssociationTests(unittest.TestCase):
         association = _associate_p_arrivals_grid(self.real_event_picks(), min_stations=6)
         self.assertIsNotNone(association)
         emitted = []
-        associator = _AutoNetworkAssociator(emitted.append, min_stations=6, max_stations=16)
+        started_magnitude = []
+        associator = _AutoNetworkAssociator(emitted.append, min_stations=6, max_stations=16,
+                                             magnitude_callback=lambda event: started_magnitude.append(event))
         for row in self.real_event_picks():
             associator.add(row)
         with associator._solve_timer_lock:
@@ -155,15 +157,28 @@ class PhysicalPAssociationTests(unittest.TestCase):
         received_seed = {}
         def fail_taup(picks, model_name, initial_guess=None):
             received_seed["value"] = initial_guess
+            # The preliminary epicentre must already be visible before TauP starts.
+            received_seed["event_visible_before_refinement"] = any(item.get("type") == "event" for item in emitted)
+            received_seed["magnitude_started_before_refinement"] = bool(started_magnitude)
             raise RuntimeError("sin refinamiento TauP")
-        with patch("app.locate_solution", side_effect=fail_taup), \
+        # The legacy grid is used here only to synthesize a deterministic
+        # association fixture. The monitor receives it through the PyOcto
+        # adapter boundary, matching the v1.6 production architecture.
+        association["engine"] = "pyocto"
+        association["method"] = "PyOcto 0.2.2 test fixture"
+        with patch("app.associate_with_pyocto", return_value=(association, {"status": "associated"})), \
+             patch("app.locate_solution", side_effect=fail_taup), \
              patch("app.threading.Thread", ImmediateThread):
             associator._try_solve(force=True)
         self.assertIsNotNone(received_seed.get("value"))
         self.assertAlmostEqual(received_seed["value"]["latitudeSeed"], self.source[0], delta=0.5)
-        self.assertTrue(any(item.get("type") == "candidate" for item in emitted))
+        self.assertTrue(received_seed.get("event_visible_before_refinement"))
+        self.assertTrue(received_seed.get("magnitude_started_before_refinement"))
+        self.assertFalse(any(item.get("type") == "candidate" for item in emitted))
         self.assertTrue(any(item.get("type") == "event" for item in emitted))
         self.assertEqual(associator.events[0]["status"], "preliminar_baja_confianza")
+        self.assertEqual(associator.events[0]["locationRefinement"]["status"], "fixed_depth")
+        self.assertAlmostEqual(associator.events[0]["solution"]["latitude"], self.source[0], delta=0.5)
 
     def test_strict_monitor_does_not_promote_random_station_triggers(self):
         random.seed(2)
@@ -185,7 +200,12 @@ class PhysicalPAssociationTests(unittest.TestCase):
             if associator._solve_timer is not None:
                 associator._solve_timer.cancel()
                 associator._solve_timer = None
-        associator._try_solve(force=True)
+        with patch("app.associate_with_pyocto", return_value=(None, {
+            "status": "no_association", "candidateStations": 31,
+            "requiredStations": 9,
+            "message": "PyOcto no encontró asociación: se necesitan 9 estaciones coherentes.",
+        })):
+            associator._try_solve(force=True)
         self.assertFalse(any(item.get("type") == "candidate" for item in emitted))
         self.assertFalse(any(item.get("type") == "event" for item in emitted))
         progress = [item for item in emitted if item.get("type") == "association"][-1]

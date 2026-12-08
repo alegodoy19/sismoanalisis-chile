@@ -35,7 +35,7 @@ class MonitorConfigurationTests(unittest.TestCase):
         self.assertEqual(cfg["minimumCandidateRatio"], 2.2)
         self.assertEqual(cfg["associationWindowSeconds"], 900)
         self.assertEqual(cfg["maximumRmsSeconds"], 2.5)
-        self.assertEqual(DEFAULT_MONITOR_SETTINGS["maxFdsnStations"], 48)
+        self.assertEqual(DEFAULT_MONITOR_SETTINGS["maxFdsnStations"], 24)
 
     def test_public_monitor_config_advertises_physical_association_thresholds(self):
         cfg = monitor_config()
@@ -216,7 +216,7 @@ class LiveDetectorWiringTests(unittest.TestCase):
         self.assertEqual(pick["triggerOff"], 1.8)
         self.assertGreaterEqual(pick["candidateRatio"], 5.0)
 
-    def test_detector_selects_newest_recent_arrival_not_older_stronger_coda(self):
+    def test_detector_selects_first_arrival_before_later_coda(self):
         class Stats:
             sampling_rate = 20.0
             starttime = datetime.now(timezone.utc) - timedelta(seconds=100)
@@ -235,7 +235,7 @@ class LiveDetectorWiringTests(unittest.TestCase):
         pick = detect_recent_candidate(Trace(), "P", recent_seconds=95, trigger_on=2.8, trigger_off=1.1)
         self.assertIsNotNone(pick)
         offset = (datetime.fromisoformat(pick["time"].replace("Z", "+00:00")) - Stats.starttime).total_seconds()
-        self.assertAlmostEqual(offset, 80.0, delta=2.0)
+        self.assertAlmostEqual(offset, 40.0, delta=2.0)
 
 
 class RollingWaveformBufferTests(unittest.TestCase):

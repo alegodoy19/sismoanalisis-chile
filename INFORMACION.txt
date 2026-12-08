@@ -1,132 +1,70 @@
-# Dependencias para Render / instalar con: pip install -r INFORMACION.txt
+# Dependencias de ejecución para Render / pip install -r INFORMACION.txt
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
 requests>=2.32,<3
 numpy>=2.0,<3
 scipy>=1.15,<2
 obspy>=1.5.2,<1.6
+pandas>=2.2,<3
+pyproj>=3.6,<4
+pyocto==0.2.2
 
-# -----------------------------------------------------------------------------
-# INFORMACION DEL SISTEMA — SismoAnálisis Chile v1.4
-# -----------------------------------------------------------------------------
-# Aplicacion web de monitoreo y analisis sismologico centrada en Chile.
-# El mapa es la vista principal. El modo normal prioriza eventos; "Detras del
-# sistema" expone adquisicion, muestras, estaciones, fases, asociaciones y errores.
+# SISTEMA: SismoAnálisis Chile v1.6
+# Motor automático: ObsPy (adquisición, trazas, STA/LTA, TauP) + PyOcto 0.2.2
+# La interfaz web sigue siendo FastAPI + JavaScript + Leaflet.
 #
-# ADQUISICION
-# - Descubre estaciones y canales mediante FDSN Station del CSN.
-# - Intenta SeedLink para flujo continuo. La conexion TCP abierta por si sola no
-#   demuestra que esten llegando paquetes MiniSEED; la telemetria diferencia ambos.
-# - Si SeedLink no entrega trazas, el monitor usa FDSN DataSelect por ventanas.
-#   Es un respaldo periodico de archivo, no una transmision continua ni una alerta
-#   temprana. La latencia puede ser superior a la del monitor SeedLink.
-# - El respaldo adaptativo comienza con retardo de archivo y aumenta gradualmente
-#   hasta 300 s cuando el archivo no devuelve muestras; reduce el retardo cuando
-#   recupera ciclos estables. Las ventanas se solapan y se combinan por indice de
-#   muestra para no reiniciar el historial de STA/LTA.
-# - Las consultas Availability se realizan por seleccion explicita de red,
-#   estacion, ubicacion, canal y tiempo. Un HTTP 400 se conserva como fallo de esa
-#   consulta y no se interpreta como cero actividad sismica.
-# - El usuario debe mantener abierta la sesion web. Render Free puede suspender,
-#   reiniciar o limitar el servicio; no garantiza vigilancia 24/7.
+# ADQUISICIÓN
+# - FDSN Station descubre metadatos; DataSelect descarga MiniSEED por ventanas.
+# - SeedLink se anuncia como vivo solo si se reciben paquetes, no por TCP abierto.
+# - FDSN es un respaldo de archivo con retraso; no es transmisión continua.
+# - El monitor debe mantener una sesión WebSocket activa. Render Free puede dormir
+#   tras 15 minutos sin tráfico, reiniciar y perder el filesystem efímero.
 #
-# DETECCION DE FASES
-# - El detector procesa componentes verticales para candidatos P y componentes
-#   horizontales para candidatos S mediante STA/LTA, histeresis y refinamiento AIC.
-# - Una S procesada antes de la P de su misma estacion queda pendiente. Solo se
-#   incorpora si luego aparece una P anterior y el intervalo S-P es compatible.
-# - Los picks STA/LTA son candidatos instrumentales, no fases revisadas ni prueba
-#   de un terremoto. Las fases observadas no se inventan.
-# - Los umbrales configurables se aplican antes de la asociacion de red.
+# DETECCIÓN DE FASES
+# - ObsPy procesa las formas de onda; el picker actual usa STA/LTA + AIC.
+# - Las salidas son candidatos P/S, no picks revisados por un sismólogo.
+# - No se fabrican fases S cuando no hay una observación en los canales.
+# - SeisBench/PhaseNet no se instala ni activa por defecto porque necesita PyTorch
+#   y descargar pesos; el endpoint de motores informa si está presente.
 #
-# ASOCIACION DE RED — CAMBIO PRINCIPAL v1.4
-# - El monitor automatico exige por defecto 6 estaciones (configurable de 5 a 20).
-# - Ya no utiliza compatibilidad par-a-par como regla suficiente para crear una
-#   alerta publica. Esa regla podia unir disparos de estaciones lejanas dentro de
-#   una ventana nacional amplia y producir agrupaciones espurias.
-# - La asociacion P busca ubicaciones candidatas en una malla sobre Chile y calcula
-#   tiempos de origen inversos con velocidades corticales promedio. Solo acepta
-#   grupos compactos y espacialmente distribuidos, con RMS de origen <= 3.5 s.
-# - Para reducir coincidencias fortuitas cuando muchas estaciones generan ruido,
-#   el grupo coherente debe incluir al menos el 30 % de las estaciones que tengan
-#   candidatos P validos por relacion STA/LTA, y nunca menos del minimo configurado.
-# - Se guarda en el evento la cantidad de estaciones coherentes, elegibles,
-#   requeridas, proporcion de soporte y RMS. La interfaz informa por que espera,
-#   rechaza o acepta una asociacion.
-# - La ventana de memoria nacional por defecto es 900 s (configurable 120-1500 s).
-#   Esta ventana conserva picks; NO es por si sola una regla de asociacion.
-# - La asociacion de malla es una semilla preliminar, no una localizacion oficial.
-#   El refinamiento hipocentral intenta usar el modelo TauP iasp91 cuando esta
-#   disponible y revisa residuos, RMS, GAP, convergencia y limites de busqueda.
+# ASOCIACIÓN AUTOMÁTICA — PyOcto
+# - PyOcto 0.2.2 es el asociador principal; recibe DataFrames Pandas con station,
+#   phase y epoch, más el inventario de estaciones transformado a coordenadas km.
+# - La red chilena no se proyecta como un único rectángulo nacional. Se generan
+#   regiones locales solapadas de estaciones candidatas, limitadas por radio.
+# - Solo incluye estaciones con picks dentro de la ventana vigente y conserva
+#   picks separados de una misma estación para no descartar eventos consecutivos.
+# - PyOcto recibe como mínimo el número configurado de picks P únicos y devuelve
+#   eventos y asignaciones con residuos. Se exigen suficientes estaciones P y RMS
+#   de residuos finito antes de publicar una asociación.
+# - El asociador 0D homogéneo es una semilla de asociación regional, no un modelo
+#   chileno de velocidades ni una localización final calibrada. Su tolerancia y
+#   velocidad son configurables mediante variables PYOCTO_* en Render. La región homogénea es semilla preliminar, no modelo final.
+# - Si PyOcto no encuentra un evento, no se promueve la antigua malla como evento.
+# - Si PyOcto no puede importarse o falla, la asociación se detiene y se informa
+#   el error. La antigua malla no se promociona como sustituto científico.
 #
-# LOCALIZACION Y PROFUNDIDAD
-# - Con P coherentes en al menos el minimo de estaciones, la app intenta obtener
-#   latitud, longitud y tiempo de origen. Si solo hay P, la profundidad queda
-#   fijada explicitamente en 10 km; ese valor NO es una medicion.
-# - Si TauP no converge, una asociacion P-only que supere los controles de malla
-#   puede proporcionar una coordenada horizontal de baja confianza. Se etiqueta
-#   como aproximacion con velocidad cortical promedio, sin covarianza estadistica.
-# - Para liberar la profundidad con 3 o mas estaciones se exigen fases S observadas
-#   en al menos 3 estaciones independientes, al menos 3 P y 6 llegadas en total.
-#   Con menos cobertura S, la profundidad permanece fijada a 10 km.
-# - La ruta de 2 estaciones se conserva solo para calculos manuales/compatibilidad;
-#   una solucion con dos estaciones se considera de muy baja confianza. El monitor
-#   publico automatico no permite umbrales inferiores a 5 estaciones.
-# - Las alertas candidatas no se etiquetan como terremotos confirmados. Una
-#   localizacion preliminar requiere revision sismologica independiente.
+# LOCALIZACIÓN
+# - Las coordenadas y el tiempo de origen preliminares de PyOcto alimentan el
+#   refinamiento de inversión de ObsPy TauP con iasp91.
+# - Si solo hay P, la profundidad permanece fijada y se identifica como no medida.
+# - La profundidad libre requiere fases S observadas suficientes y geometría apta.
+# - Las soluciones son experimentales y deben ser comparadas con el catálogo CSN.
 #
-# MAGNITUDES
-# - ML: elimina respuesta instrumental a velocidad (VEL), simula Wood-Anderson
-#   con PAZ canonica y mide amplitudes horizontales; el corte epicentral es 600 km.
-# - La correccion de atenuacion usada es una aproximacion de Bakun-Joyner para
-#   California central y NO esta calibrada para Chile.
-# - Mw: usa desplazamiento del suelo (DISP) y ajuste espectral Brune omega-cuadrado
-#   con parametros de propagacion asumidos. Es experimental y no es Mww.
-# - Mww solo se adjunta si existe una solucion W-phase publicada por el CSN que
-#   sea compatible en tiempo y ubicacion. La app no ejecuta una inversion W-phase.
-# - Ninguna magnitud preliminar sustituye la magnitud oficial del CSN.
+# MAGNITUD
+# - ML usa amplitudes Wood-Anderson; la corrección de atenuación está descrita en
+#   magnitude.py y aún requiere calibración con terremotos chilenos.
+# - Mw Brune es experimental; Mww se adjunta solo desde un resultado W-phase CSN
+#   compatible. No se calcula Mww con el ajuste Brune.
 #
-# INTERFAZ, DATOS Y LIMITACIONES DE DESPLIEGUE
-# - El mapa permite alternar satelite/topografico y consultar estaciones y eventos.
-# - Preferencias y filtros se guardan en el navegador; se pueden exportar/importar.
-# - Render Free y el almacenamiento efimero no garantizan estado persistente ni
-#   ejecucion continua. El monitor opera mientras exista una sesion activa.
-# - Si hay muestras pero no picks, revisar canales, ventanas y relacion STA/LTA.
-#   Si hay picks pero no asociacion, revisar soporte del 30 %, RMS y calidad de picks.
-#   Si hay asociacion pero no ubicacion, revisar locationAttempt, TauP, geometria y
-#   residuales. El modo diagnostico debe distinguir estos estados.
+# DIAGNÓSTICO
+# - GET /api/diagnostics/engines informa motores realmente instalados en Render;
+#   ok=true solo si ObsPy, PyOcto y TauP están todos disponibles.
+# - GET /api/diagnostics/acquisition inspecciona las fuentes y una muestra real.
+# - Si association.available es false, PyOcto no se ha cargado y el despliegue no
+#   está ejecutando la ruta prevista.
 #
-# DESPLIEGUE EN RENDER
-# - Python 3.12.8, declarado en .python-version.
-# - Build Command: pip install -r INFORMACION.txt
-# - Start Command: uvicorn app:app --host 0.0.0.0 --port $PORT
-# - Health Check Path: /api/ready
-# - La app se utiliza desde el navegador; no requiere instalar Python en el PC.
-#
-# ENDPOINTS
-# - GET /api/ready: estado local del backend.
-# - GET /api/health/sources: conectividad de servicios FDSN y prueba TCP SeedLink.
-# - GET /api/diagnostics/acquisition: Availability y descarga real MiniSEED desde
-#   el servidor desplegado, con diagnostico separado de conectividad y muestras.
-# - GET /api/monitor/config: configuracion efectiva y minimo automatico de red.
-# - POST /api/monitor/cycle: ejecucion de un ciclo de adquisicion.
-# - POST /api/monitor/locate: localizacion manual de picks automaticos confirmados.
-# - WS /ws/monitor: adquisicion, STA/LTA, asociacion, localizacion y magnitud.
-#
-# VALIDACION
-# - Las pruebas automatizadas utilizan llegadas sinteticas para verificar la
-#   asociacion de un origen conocido, el rechazo de disparos aleatorios, el control
-#   de soporte proporcional, el calculo de profundidad con S y la ruta de magnitud.
-# - Las pruebas sinteticas no garantizan que Render pueda acceder al CSN ni que la
-#   red real produzca una solucion. La descarga MiniSEED, SeedLink y la latencia
-#   deben confirmarse desde el servicio desplegado.
-# - La velocidad cortical promedio de la malla P-only es una aproximacion. Debe
-#   calibrarse con eventos historicos chilenos revisados antes de uso operativo.
-#
-# FUENTES TECNICAS
-# - https://www.csn.uchile.cl/formulas-para-estimar-la-magnitud/
-# - https://www.csn.uchile.cl/focalmechanism/
-# - https://eew.csn.uchile.cl/seedlink/
-# - https://eew.csn.uchile.cl/fdsnws/station/1/
-# - https://eew.csn.uchile.cl/fdsnws/dataselect/1/
-# - https://eew.csn.uchile.cl/fdsnws/availability/1/
+# DESPLIEGUE
+# - Render usa Python 3.12.8 y las ruedas Linux precompiladas de PyOcto 0.2.2.
+# - PyOcto se limita a un hilo y cinco regiones para controlar CPU/memoria.
+# - Render Free sirve para pruebas; no garantiza vigilancia 24/7 ni estado persistente.

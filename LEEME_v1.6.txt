@@ -1,0 +1,64 @@
+SISMOANÁLISIS CHILE v1.6 — MOTOR PyOcto
+========================================
+
+QUÉ CAMBIA
+- La asociación automática ya no usa la malla geográfica propia como camino normal.
+- El motor principal es PyOcto 0.2.2, usando sus interfaces oficiales pandas.
+- ObsPy mantiene adquisición, procesado MiniSEED, picker STA/LTA+AIC y TauP.
+- Los candidatos se dividen en regiones locales solapadas para respetar la
+  proyección local de PyOcto y evitar asociar toda la red de Chile como un único
+  bloque geométrico.
+- Cada evento debe tener soporte P suficiente y residuos finitos aceptables.
+- El inventario de asociación se recalcula dentro de la ventana de tiempo vigente;
+  disparos antiguos no inflan los umbrales. Las reactivaciones separadas de una
+  misma estación se conservan para que PyOcto pueda separar eventos consecutivos.
+- Las coordenadas PyOcto se consideran preliminares; TauP iasp91 intenta refinar.
+- La profundidad no se presenta como medida cuando solo hay picks P.
+
+INSTALACIÓN EN RENDER
+1. Sustituir los archivos del repositorio por el contenido de este ZIP, manteniendo
+   la estructura raíz (app.py, pyocto_engine.py, static/, etc.).
+2. Confirmar Build Command: pip install -r INFORMACION.txt
+3. Confirmar Start Command: uvicorn app:app --host 0.0.0.0 --port $PORT
+4. Mantener Python 3.12.8; requirements fija pyocto==0.2.2.
+5. Desplegar y abrir /api/diagnostics/engines.
+6. Confirmar association.available=true, waveform.available=true,
+   travelTimes.available=true y pipelineReady=true ANTES de evaluar detecciones.
+   La API devuelve ok=false cuando falta cualquiera de estos motores; no confundirlo
+   con /api/ready, que solo comprueba que FastAPI arrancó.
+7. Abrir Detrás del sistema; el mismo estado de motores aparece en el panel.
+8. Si PyOcto no carga, el monitor se detiene sin publicar eventos desde el
+   algoritmo antiguo. Corregir la instalación antes de volver a evaluar.
+
+PRUEBA OPERATIVA
+- Iniciar el monitor y esperar trazas reales.
+- Comprobar que las estaciones generan candidatos P con tiempos UTC y coordenadas.
+- Revisar que la asociación indique motor PyOcto, estaciones P asociadas y RMS.
+- Confirmar que TauP actualiza la misma solución (o deja profundidad fijada y
+  explica el motivo); no aceptar solo el contador de estaciones como evento.
+- Comparar candidatos con el catálogo oficial del CSN. No son alertas oficiales.
+
+LIMITACIONES RECONOCIDAS
+- El adaptador se probó localmente con un doble de la API documentada porque este
+  entorno no tiene acceso de red para instalar el wheel compilado de PyOcto. Los
+  tests del adaptador verifican transformación de datos, agrupación y gates, pero
+  no equivalen a una prueba científica del binario PyOcto instalado en Render.
+- La asociación PyOcto usa una velocidad homogénea de referencia como semilla.
+  La calidad para sismicidad profunda de subducción depende del refinamiento TauP
+  y de un modelo 1D regional chileno, que aún no se ha calibrado en esta versión.
+- La magnitud ML/Mw continúa requiriendo calibración regional y validación contra
+  eventos CSN conocidos.
+- Render Free puede suspender la app si no recibe tráfico durante 15 minutos,
+  reiniciar procesos y perder archivos locales. No equivale a un servidor sísmico
+  profesional 24/7. Para vigilancia continua hay que alojar el motor en una
+  instancia always-on o un worker persistente.
+
+DEPENDENCIAS INTEGRADAS
+- ObsPy 1.5.x: lectura y procesamiento de señales, STA/LTA/AIC y TauP.
+- PyOcto 0.2.2: asociación 4D de picks P/S.
+- Pandas + PyProj: formatos de entrada y transformaciones espaciales PyOcto.
+- SeisBench/PhaseNet: detectado solo como opcional; no activado por defecto para
+  evitar añadir PyTorch y descarga de modelos al servicio web gratuito.
+- SeisComP: no se empaqueta dentro de esta app. Es una plataforma de operación
+  completa que requiere instalación Linux y servicios/metadata propios; no es una
+  simple biblioteca Python que se pueda cargar dentro de este proceso FastAPI.

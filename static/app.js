@@ -6,8 +6,8 @@ const DEBUG_MODE_KEY = "sismoanalisis.debug-mode";
 const DEFAULT_SETTINGS = {
   region: { minlatitude: -60, maxlatitude: -15, minlongitude: -115, maxlongitude: -65 },
   seedlinkEnabled: true,
-  maxSeedLinkStations: 64,
-  maxFdsnStations: 48,
+  maxSeedLinkStations: 32,
+  maxFdsnStations: 24,
   fdsnPollIntervalSeconds: 60,
   fdsnWindowSeconds: 180,
   fdsnDelaySeconds: 60,
@@ -35,8 +35,8 @@ function loadSettings() {
     const merged = { ...DEFAULT_SETTINGS, ...raw, region: { ...DEFAULT_SETTINGS.region, ...(raw.region || {}) } };
     merged.excludedStations = Array.isArray(merged.excludedStations) ? [...new Set(merged.excludedStations.map(x => String(x).trim().toUpperCase()).filter(Boolean))] : [];
     // Acquisition ceilings are platform-controlled; the app samples all available stations up to these limits.
-    merged.maxSeedLinkStations = 64;
-    merged.maxFdsnStations = 48;
+    merged.maxSeedLinkStations = 32;
+    merged.maxFdsnStations = 24;
     // The former default (90 s window / 18 s archive lag) queried too close to
     // the live edge. FDSN DataSelect serves archived MiniSEED, which may lag the
     // public SeedLink feed. Migrate only the untouched former defaults.
@@ -174,6 +174,7 @@ function applyDebugMode(enabled, persist = true) {
     renderDebugLog();
     renderDebugRuntimeStats();
     checkSourceDiagnostics();
+    checkEngineDiagnostics();
   }
 }
 function toggleDebugMode() {
@@ -228,6 +229,44 @@ function renderDebugRuntimeStats(data = state.monitor.telemetry || {}) {
     }
   }
 }
+async function checkEngineDiagnostics() {
+  const host = $("debugEngineStatus");
+  if (!host || !state.debugMode) return;
+  host.textContent = "Consultando motores científicos instalados en Render…";
+  try {
+    const response = await fetch(`${API}/api/diagnostics/engines`, { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+    const engines = data.engines || {};
+    const rows = [
+      ["Asociación automática", engines.association],
+      ["Señales / MiniSEED", engines.waveform],
+      ["Tiempos de viaje", engines.travelTimes],
+      ["Detector de fases", engines.picker],
+      ["Picker neuronal", engines.mlPicker],
+    ];
+    host.innerHTML = `<div class="debug-source-status">${rows.map(([label, engine]) => {
+      const available = Boolean(engine?.available);
+      const detail = engine?.version ? `v${engine.version}` : (engine?.mode || (available ? "disponible" : "no instalado"));
+      const suffix = engine?.note ? ` · ${engine.note}` : (engine?.error ? ` · ${engine.error}` : "");
+      return `<span class="debug-source-pill ${available ? "ok" : "fail"}" title="${escapeHtml(label + suffix)}">${escapeHtml(label)}: ${escapeHtml(detail)}</span>`;
+    }).join("")}</div><p>Ruta automática desplegada: <strong>${escapeHtml(data.pipeline || "no identificada")}</strong></p>`;
+    const assoc = engines.association || {};
+    if (data.pipelineReady) {
+      pushDebugMessage("info", `Cadena científica lista: ObsPy ${engines.waveform?.version || ""} · PyOcto ${assoc.version || ""} · TauP disponible.`);
+    } else {
+      const missing = [engines.waveform, assoc, engines.travelTimes]
+        .filter(engine => !engine?.available)
+        .map(engine => engine?.name || "motor desconocido");
+      pushDebugMessage("error", `Pipeline científico NO listo. Faltan: ${missing.join(", ") || "dependencias"}. La asociación no publicará eventos con el motor antiguo.`);
+    }
+    if (state.debugMode) renderDebugLog();
+  } catch (error) {
+    host.textContent = `No se pudo consultar el estado de los motores: ${error.message}`;
+    pushDebugMessage("error", `Diagnóstico de motores: ${error.message}`);
+  }
+}
+
 async function checkSourceDiagnostics() {
   const host = $("debugSourceStatus");
   if (!host || !state.debugMode) return;
@@ -1064,7 +1103,7 @@ function readSettingsForm() {
   return {
     ...state.settings,
     region: { minlatitude: number("cfgMinLat"), maxlatitude: number("cfgMaxLat"), minlongitude: number("cfgMinLon"), maxlongitude: number("cfgMaxLon") },
-    maxSeedLinkStations: 64, maxFdsnStations: 48,
+    maxSeedLinkStations: 32, maxFdsnStations: 24,
     fdsnPollIntervalSeconds: number("cfgFdsnPoll"), fdsnWindowSeconds: number("cfgFdsnWindow"),
     fdsnDelaySeconds: number("cfgFdsnDelay"), seedlinkEnabled: $("cfgSeedlinkEnabled").checked,
     filterLowHz: number("cfgFilterLow"), filterHighHz: number("cfgFilterHigh"),
@@ -1191,11 +1230,11 @@ function monitorWsUrl() {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
   const cfg = state.settings;
   const params = new URLSearchParams({
-    minStations: String(state.monitor.minStations), maxStations: "64",
+    minStations: String(state.monitor.minStations), maxStations: "32",
     minlatitude: String(cfg.region.minlatitude), maxlatitude: String(cfg.region.maxlatitude),
     minlongitude: String(cfg.region.minlongitude), maxlongitude: String(cfg.region.maxlongitude),
-    seedlinkEnabled: String(cfg.seedlinkEnabled), maxSeedLinkStations: "64",
-    maxFdsnStations: "48", fdsnPollIntervalSeconds: String(cfg.fdsnPollIntervalSeconds),
+    seedlinkEnabled: String(cfg.seedlinkEnabled), maxSeedLinkStations: "32",
+    maxFdsnStations: "24", fdsnPollIntervalSeconds: String(cfg.fdsnPollIntervalSeconds),
     fdsnWindowSeconds: String(cfg.fdsnWindowSeconds), fdsnDelaySeconds: String(cfg.fdsnDelaySeconds),
     filterLowHz: String(cfg.filterLowHz), filterHighHz: String(cfg.filterHighHz),
     staSeconds: String(cfg.staSeconds), ltaSeconds: String(cfg.ltaSeconds),
@@ -1352,10 +1391,11 @@ function handleMonitorMessage(message) {
       $("monitorModeBadge").textContent = live ? "SEEDLINK · FLUJO CONTINUO" : "FDSN · VENTANAS AUTOMÁTICAS";
       $("monitorModeBadge").className = `monitor-mode-badge ${live ? "live" : "fallback"}`;
       $("monitorServerLabel").textContent = message.server ? `Fuente: ${message.server}` : "Fuente: CSN";
-      $("mapFeedLabel").textContent = "EN VIGILANCIA";
+      $("mapFeedLabel").textContent = live ? "SEÑAL EN VIVO" : "ARCHIVO FDSN · RETRASADO";
       setStatus("monitorStatus", message.message || "Adquisición iniciada.", live ? "success" : "");
     } else if (message.status === "fallback") {
-      setStatus("monitorStatus", message.message || "SeedLink no disponible; activando respaldo FDSN.", "error");
+      $("mapFeedLabel").textContent = "CAMBIANDO A ARCHIVO";
+      setStatus("monitorStatus", message.message || "SeedLink no disponible; activando respaldo FDSN.", "");
     } else {
       setStatus("monitorStatus", message.message || message.status || "Estado actualizado.", "");
     }
@@ -1420,7 +1460,7 @@ function handleMonitorMessage(message) {
     }
     if (state.debugMode && (!state.monitor.focusStation || state.monitor.focusStation === id)) renderMonitorTraces();
     $("monitorLastRun").textContent = new Date().toISOString().slice(11,19);
-    $("mapFeedLabel").textContent = state.monitor.running ? "EN VIGILANCIA" : "MONITOR DETENIDO";
+    $("mapFeedLabel").textContent = state.monitor.running ? (state.monitor.mode === "seedlink" ? "SEÑAL EN VIVO" : "ARCHIVO FDSN · RETRASADO") : "MONITOR DETENIDO";
     return;
   }
   if (type === "pick") {
@@ -1471,6 +1511,7 @@ function handleMonitorMessage(message) {
   if (type === "event") {
     if (!message.event) return;
     const sameEvent = state.monitor.events.findIndex(old => old.id === message.event.id);
+    const isNewEvent = sameEvent < 0;
     if (sameEvent >= 0) state.monitor.events[sameEvent] = message.event;
     else state.monitor.events.unshift(message.event);
     state.monitor.events = state.monitor.events.slice(0, 50);
@@ -1481,9 +1522,10 @@ function handleMonitorMessage(message) {
     renderActiveEventPanel();
     updateMonitorMetrics();
     renderMap();
-    setStatus("monitorStatus", `Evento preliminar asociado: ${message.event.stationCount} estaciones · RMS ${Number(message.event.solution.rmsSeconds).toFixed(2)} s. Magnitud en evaluación.`, "success");
-    toast("Se generó una localización preliminar experimental.");
-    pushDebugMessage("event", `Localización preliminar ${message.event.id}: ${Number(message.event.solution.latitude).toFixed(3)}°, ${Number(message.event.solution.longitude).toFixed(3)}°; profundidad ${Number(message.event.solution.depthKm).toFixed(1)} km.`);
+    const rms = Number(message.event.solution?.rmsSeconds);
+    setStatus("monitorStatus", `Epicentro preliminar: ${Number(message.event.solution?.latitude).toFixed(3)}°, ${Number(message.event.solution?.longitude).toFixed(3)}° · ${message.event.stationCount} estaciones · RMS ${Number.isFinite(rms) ? `${rms.toFixed(2)} s` : "pendiente"}.`, "success");
+    if (isNewEvent) toast("Se generó una localización preliminar experimental.");
+    pushDebugMessage("event", `Localización preliminar ${message.event.id}: ${Number(message.event.solution?.latitude).toFixed(3)}°, ${Number(message.event.solution?.longitude).toFixed(3)}°; profundidad ${Number(message.event.solution?.depthKm).toFixed(1)} km (fijada si es P-only).`);
     return;
   }
   if (type === "magnitude") {
@@ -1534,7 +1576,8 @@ function handleMonitorMessage(message) {
       const level = message.status === "localizando" ? "info" : "warning";
       pushDebugMessage(level, message.message || `Estado de localización: ${message.status}.`);
       if (state.debugMode) renderDebugLog();
-      setStatus("monitorStatus", message.message || "La asociación está en evaluación.", message.status === "localizando" ? "success" : "");
+      const engineLabel = String(message.engine || "").toLowerCase() === "pyocto" ? "PyOcto" : "motor de asociación";
+      setStatus("monitorStatus", message.message || `La asociación está en evaluación con ${engineLabel}.`, message.status === "localizando" ? "success" : "");
     }
     return;
   }
@@ -1775,10 +1818,11 @@ function renderActiveEventPanel() {
   const diagnosticLine = diag.eventStations != null
     ? ` Datos: ${diag.stationsWithWaveformBuffers || 0}/${diag.eventStations} estaciones con trazas · ${diag.velocityCorrectedChannels || 0} canales VEL · ${diag.displacementCorrectedChannels || 0} canales DISP · ${magnitude.stationsWithWoodAndersonAmplitude || 0} estaciones con amplitud WA.`
     : "";
+  const refinementNote = event.locationRefinement?.message ? ` ${event.locationRefinement.message}` : "";
   const weakLocationNote = sol.depthConstrained
     ? " Profundidad fijada a 10 km por falta de fases suficientes; no es una profundidad medida."
     : (eventStationCount <= 2 ? " Profundidad estimada con dos estaciones P/S; solución de muy baja confianza." : "");
-  $("activeEventMagState").textContent = (magnitude.message || magnitude.ML?.message || "Magnitudes en evaluación.") + diagnosticLine + weakLocationNote;
+  $("activeEventMagState").textContent = (magnitude.message || magnitude.ML?.message || "Magnitudes en evaluación.") + diagnosticLine + weakLocationNote + refinementNote;
   const diagnosticHost = $("activeEventDiagnosticRows");
   if (diagnosticHost) {
     const rows = Array.isArray(magnitude.stationDetails) ? magnitude.stationDetails : [];
@@ -1888,7 +1932,7 @@ $("settingsButton").addEventListener("click", openSettings);
 $("themeToggleButton")?.addEventListener("click", toggleTheme);
 $("debugModeToggleButton")?.addEventListener("click", toggleDebugMode);
 $("debugLogClear")?.addEventListener("click", () => { state.monitor.debugLog = []; renderDebugLog(); });
-$("debugSourceCheck")?.addEventListener("click", checkSourceDiagnostics);
+$("debugSourceCheck")?.addEventListener("click", () => { checkSourceDiagnostics(); checkEngineDiagnostics(); });
 $("debugAcquisitionCheck")?.addEventListener("click", checkAcquisitionDiagnostics);
 $("settingsClose").addEventListener("click", () => $("settingsDialog").close());
 $("settingsCancel").addEventListener("click", () => $("settingsDialog").close());

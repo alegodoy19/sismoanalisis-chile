@@ -1,0 +1,56 @@
+SismoAnálisis Chile — Cambios de la versión 1.5
+
+Objetivo
+Reducir las demoras que impedían mostrar un resultado útil y evitar que las
+operaciones de refinamiento o los picks que siguen llegando bloqueen la primera
+respuesta visible.
+
+1. Publicación de la primera localización
+- Cuando la malla de asociación P encuentra un origen común y supera los
+  controles de soporte y residuales, la aplicación publica inmediatamente una
+  coordenada epicentral horizontal preliminar de baja confianza.
+- La profundidad se fija a 10 km solo como restricción de cálculo; no se presenta
+  como una medición.
+- El refinamiento TauP corre en segundo plano y actualiza el mismo evento cuando
+  consigue una solución aceptable. Si no converge, el epicentro P-only permanece
+  visible con su limitación explícita.
+
+2. Menos trabajo repetido por estación
+- El buffer mantiene hasta 300 s de señal para análisis posteriores.
+- El detector filtra una ventana móvil de 90 s en lugar de volver a filtrar los
+  720 s completos en cada evaluación.
+- La ventana de análisis de picks P/S se acota y la telemetría gráfica usa menos
+  estaciones, menor frecuencia y menos puntos.
+- El pick seleccionado es el primer inicio creíble de la ventana, no el último
+  disparo, para reducir la selección de coda o re-disparos tardíos.
+
+3. Asociación sin espera indefinida
+- El temporizador de asociación ya no se cancela y reinicia con cada nuevo pick.
+- El motor conserva un intervalo mínimo de 8 s entre intentos automáticos para
+  controlar CPU, pero una red ocupada no puede postergar el próximo intento sin fin.
+
+4. Primera evaluación de magnitud
+- La primera evaluación no espera hasta 180 s por las últimas ventanas S predichas
+  en todas las estaciones.
+- Se evalúan primero las ventanas disponibles de P y se omiten temporalmente las
+  ventanas S que aún no tienen muestras.
+- Se mantienen reintentos acotados para cuando lleguen más formas de onda.
+- ML/Mw continúan siendo estimaciones preliminares sujetas a las limitaciones de
+  respuesta instrumental y calibración chilena descritas en INFORMACION.txt.
+
+5. Carga de adquisición y distinción de fuentes
+- Se reducen los máximos predeterminados a 32 estaciones SeedLink y 24 estaciones
+  FDSN para evitar sobrecargar el servicio en el plan actual.
+- El watchdog para ausencia de paquetes SeedLink es de 12 s antes de recurrir al
+  respaldo por ventanas FDSN.
+- La interfaz muestra SEÑAL EN VIVO solo cuando la fuente es SeedLink. Si se usa
+  FDSN, la etiqueta es ARCHIVO FDSN · RETRASADO.
+
+6. Validación realizada
+- 77 pruebas automatizadas, incluyendo asociación con origen sintético conocido,
+  rechazo de disparos aleatorios, publicación preliminar antes de TauP,
+  actualización del mismo evento y el flujo inicial de magnitud.
+- Compilación Python, comprobación sintáctica JavaScript y arranque local del
+  backend/endpoint de readiness.
+- Estas comprobaciones no demuestran recepción SeedLink desde Render ni detección
+  de un terremoto real. Esa verificación debe hacerse desde el servicio desplegado.

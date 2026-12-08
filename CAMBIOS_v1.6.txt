@@ -1,0 +1,19 @@
+SismoAnálisis Chile v1.6
+
+1. Integración de PyOcto 0.2.2 como asociador principal.
+2. Nuevas ventanas regionales solapadas para evitar una única proyección nacional.
+3. Entrada Pandas de picks P/S y metadatos de estación en el formato oficial PyOcto.
+4. Validación de soporte P, residuos y coordenadas antes de aceptar asociación.
+5. Continuidad con refinamiento de localización ObsPy TauP iasp91.
+6. Nuevo endpoint /api/diagnostics/engines para informar módulos realmente cargados.
+7. Panel Detrás del sistema muestra si PyOcto, ObsPy, TauP y pickers opcionales están instalados.
+8. Variables PYOCTO_* configurables desde render.yaml.
+9. Si PyOcto no está instalado o falla, la asociación se detiene; no se publican eventos con la malla anterior.
+10. Añadidas pruebas unitarias del adaptador. Estas no sustituyen una validación del binario real ni de eventos reales en Render.
+10. La ventana regional recalcula estaciones candidatas con picks recientes y conserva llegadas separadas para no borrar eventos cercanos.
+11. El endpoint de motores marca pipelineReady=false si falta cualquiera de ObsPy, PyOcto o TauP.
+12. PyOcto permanece como único asociador automático del monitor normal; sin sustitución silenciosa por el algoritmo anterior.
+
+13. Búsqueda vertical PyOcto ampliada a 0–700 km; tiempo de solape aumentado a 300 s.
+14. La inversión TauP utiliza únicamente fases S asignadas por PyOcto al mismo evento, evitando mezclar disparos S de ruido u otros sismos.
+15. Prueba de regresión para impedir que una S no asignada contamine la localización.
