@@ -1,0 +1,54 @@
+SismoAnálisis Chile — v1.3
+Corrección de Availability, cola temporal de fases S y trazabilidad de localización
+
+CAMBIOS
+
+1. Availability CSN
+   - Sustituye el archivo POST de selecciones que en el despliegue devolvió HTTP
+     400 «Request contains no selections» por consultas GET explícitas.
+   - Consulta cada estación por grupo de ubicación/canales con network, station,
+     location, channel, starttime, endtime, format=text y nodata=204.
+   - Limita el número de solicitudes y registra selección, estado HTTP, segmentos,
+     selecciones vacías y errores por estación. Un 204 representa una selección
+     válida sin cobertura en el intervalo, no una falla del servicio.
+
+2. Recepción y detección de fases S
+   - Los canales horizontales pueden procesarse antes que el canal vertical.
+     Un posible S ya no se descarta por no encontrar todavía la fase P en memoria.
+   - Se guarda temporalmente el candidato horizontal y se libera solo si después
+     aparece un P de la misma estación y la diferencia S-P está entre 1 y 240 s.
+   - Se descartan candidatos horizontales que preceden al P o superan la ventana.
+   - La ventana móvil de búsqueda S aumenta a 240 s para una red de cobertura nacional.
+   - Se añade el contador de fases S pendientes al diagnóstico interno.
+
+3. Trazabilidad de localización
+   - Al asociar tres o más estaciones P, el motor inicia explícitamente una
+     localización epicentral preliminar con profundidad fijada a 10 km.
+   - Si hay fases S observadas compatibles, el diagnóstico indica que se intenta
+     resolver también la profundidad.
+   - La interfaz muestra los estados «localizando», «sin solución» y «solución débil»
+     en el registro interno, en vez de ocultar los resultados del solver.
+   - Las candidatas indican claramente que 10 km es una profundidad fijada y no medida.
+
+VALIDACIÓN
+
+- 65 pruebas automatizadas superadas.
+- Compilación Python de app.py, magnitude.py y csn_wphase.py.
+- Validación sintáctica JavaScript con node --check.
+- Pruebas cubren GET Availability con selecciones válidas, respuestas 204,
+  errores por selección, cola S/P, rechazo de falsos S anteriores al P y
+  localización preliminar P-only con profundidad expresamente fijada.
+- Estas pruebas no sustituyen la validación en Render contra el servicio externo
+  ni una validación retrospectiva con eventos reales conocidos.
+
+LIMITACIONES QUE SE MANTIENEN
+
+- SeedLink solo se considera operativo cuando llegan trazas, no por el puerto TCP.
+- FDSN DataSelect por ventanas es un respaldo periódico, no un flujo continuo.
+- Con P solamente no se puede resolver independientemente la profundidad; se fija
+  a 10 km y se muestra como tal. Se requieren llegadas S observadas y buena geometría
+  para intentar profundidad libre.
+- STA/LTA+AIC genera candidatos de fase no confirmados. La asociación de red y la
+  localización no equivalen a una detección oficial ni a una alerta temprana.
+- ML/Mw/Mww siguen siendo cálculos experimentales sujetos a datos instrumentales,
+  respuestas StationXML y validación/calibración regional.

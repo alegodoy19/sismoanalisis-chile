@@ -2118,6 +2118,28 @@ class _AutoNetworkAssociator:
                 self.attempted.clear()
             self.attempted.add(signature)
             self.last_attempt = now
+        diagnostic = {
+            "status": "localizando",
+            "stations": len(station_rows), "picks": len(selected),
+            "pCount": p_count, "sCount": s_count,
+            "message": (
+                f"Iniciando localización horizontal preliminar con {p_count} fases P y profundidad fijada a 10 km; "
+                "la profundidad real requiere fases S observadas."
+                if s_count == 0 else
+                f"Iniciando inversión con {p_count} fases P y {s_count} fases S observadas para estimar también la profundidad."
+            ),
+        }
+        selected_ids = {(p["network"], p["station"]) for p in selected}
+        with self._lock:
+            for candidate in self.events:
+                if candidate.get("status") != "network_candidate":
+                    continue
+                candidate_ids = {(x.get("network"), x.get("station")) for x in candidate.get("stationLocations", [])}
+                if len(candidate_ids & selected_ids) >= min(self.min_stations, 2):
+                    candidate["locationAttempt"] = diagnostic
+                    self.emit({"type": "candidate", "candidate": candidate})
+                    break
+        self.emit({"type": "association", **diagnostic})
         thread = threading.Thread(
             target=self._solve_cluster,
             args=(selected, len(station_rows)),
@@ -2510,34 +2532,95 @@ def _parse_fdsn_availability(text: str) -> list[dict[str, str]]:
 
 def _query_fdsn_availability(
     stations: list[dict[str, Any]], start_iso: str, end_iso: str,
-    timeout: tuple[int, int] = (5, 18),
+    timeout: tuple[int, int] = (5, 18), max_requests: int = 24,
 ) -> dict[str, Any]:
-    """Ask the CSN availability service whether MiniSEED records exist for a window."""
-    batches = _build_fdsn_bulk_batches(stations, start_iso, end_iso, stations_per_batch=16)
-    lines = [line for batch in batches for line in batch["lines"]]
-    if not lines:
-        return {"ok": False, "httpStatus": None, "spanCount": 0, "error": "No hay canales válidos para consultar disponibilidad."}
-    body = "format=text\n" + "\n".join(lines) + "\n"
-    try:
-        response = requests.post(
-            AVAILABILITY_URL, data=body,
-            headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
-            timeout=timeout,
-        )
-        if response.status_code == 204 or not response.content:
-            return {"ok": True, "httpStatus": response.status_code, "spanCount": 0, "spans": [],
-                    "message": "Availability no reportó segmentos en el intervalo consultado."}
-        if response.status_code >= 400:
-            return {"ok": False, "httpStatus": response.status_code, "spanCount": 0,
-                    "error": f"Availability HTTP {response.status_code}: {(response.text or '')[:180]}"}
-        spans = _parse_fdsn_availability(response.text)
-        latest = max((row["end"] for row in spans), default=None)
-        return {"ok": True, "httpStatus": response.status_code, "spanCount": len(spans),
-                "latestEndUTC": latest, "spans": spans[:20],
-                "message": "Availability encontró segmentos recientes." if spans else
-                           "Availability respondió, pero el formato no contenía intervalos reconocibles."}
-    except requests.RequestException as exc:
-        return {"ok": False, "httpStatus": None, "spanCount": 0, "error": f"Availability: {str(exc)[:180]}"}
+    """Query CSN Availability through bounded, explicit GET selections.
+
+    The previous implementation sent a multiline POST selection file. The live
+    CSN endpoint returned HTTP 400 ``Request contains no selections`` despite
+    DataSelect succeeding. The FDSN specification explicitly supports GET; one
+    request per station/location group avoids the server-side POST selection
+    parser and makes each failed selection identifiable.
+    """
+    if not stations:
+        return {"ok": False, "httpStatus": None, "spanCount": 0,
+                "error": "No hay estaciones para consultar disponibilidad.",
+                "queriedSelections": 0, "emptySelections": 0}
+    spans: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    queried = 0
+    empty = 0
+    http_statuses: list[int] = []
+    cap = max(1, min(48, int(max_requests)))
+    for station in stations:
+        network = str(station.get("network", "")).strip()
+        station_code = str(station.get("station", "")).strip()
+        if not network or not station_code:
+            continue
+        groups = _station_channel_groups(station)
+        for group in groups:
+            if queried >= cap:
+                break
+            channels = [str(code).strip().upper() for code in group.get("channels", [])
+                        if len(str(code).strip()) == 3 and str(code).strip().isalnum()]
+            if not channels:
+                continue
+            params = {
+                "network": network,
+                "station": station_code,
+                "location": group.get("location") or "--",
+                "channel": ",".join(sorted(set(channels))),
+                "starttime": start_iso,
+                "endtime": end_iso,
+                "format": "text",
+                "nodata": "204",
+            }
+            queried += 1
+            selection_id = f"{network}.{station_code}.{params['location']}.{params['channel']}"
+            try:
+                response = requests.get(
+                    AVAILABILITY_URL, params=params, timeout=timeout,
+                    headers={"User-Agent": "SismoAnalisisChile/monitor"},
+                )
+                http_statuses.append(int(response.status_code))
+                if response.status_code == 204 or not response.content:
+                    empty += 1
+                    continue
+                if response.status_code >= 400:
+                    errors.append({
+                        "selection": selection_id,
+                        "message": f"Availability GET HTTP {response.status_code}: {(response.text or '')[:180]}",
+                    })
+                    continue
+                parsed = _parse_fdsn_availability(response.text)
+                if parsed:
+                    spans.extend(parsed)
+                else:
+                    # A successful but empty text body is a valid no-coverage
+                    # response; preserve that distinction from an HTTP error.
+                    empty += 1
+            except requests.RequestException as exc:
+                errors.append({"selection": selection_id, "message": f"Availability GET: {str(exc)[:180]}"})
+        if queried >= cap:
+            break
+
+    latest = max((row["end"] for row in spans), default=None)
+    ok = queried > 0 and not errors
+    http_status = 200 if spans else (204 if queried and not errors else (http_statuses[-1] if http_statuses else None))
+    if spans:
+        message = f"Availability encontró {len(spans)} segmentos en {queried} consultas GET."
+    elif errors:
+        message = f"Availability no pudo completar {len(errors)} de {queried} consultas GET."
+    elif queried:
+        message = f"Availability respondió correctamente: 0 segmentos en {queried} selecciones válidas."
+    else:
+        message = "No se construyeron selecciones de canal válidas para Availability."
+    return {
+        "ok": ok, "httpStatus": http_status, "spanCount": len(spans),
+        "latestEndUTC": latest, "spans": spans[:30],
+        "queriedSelections": queried, "emptySelections": empty,
+        "errors": errors[:20], "message": message,
+    }
 
 
 def _next_fdsn_adaptive_delay(current_delay: int, configured_delay: int,
@@ -2587,6 +2670,11 @@ class _AutomaticMonitorWorker:
         self.last_pick_eval: dict[tuple[str, str, str, str], float] = {}
         self.last_trace_emit: dict[tuple[str, str, str, str], float] = {}
         self.pick_signatures: set[str] = set()
+        # Horizontal arrivals can be processed before the vertical P trace from
+        # the same station. Keep a small pending queue instead of discarding a
+        # possible S pick merely because of packet/channel arrival ordering.
+        self.pending_s_candidates: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.pending_s_lock = threading.RLock()
         self._warned_processing_keys: set[tuple[str, str, str, str]] = set()
         self.response_inventory_cache: dict[tuple[str, str], Any] = {}
         self.response_inventory_cache_expiry: dict[tuple[str, str], float] = {}
@@ -3506,9 +3594,12 @@ class _AutomaticMonitorWorker:
         self.last_telemetry_emit = now
         active_stations = sum(1 for seen in self.active_station_last_seen.values() if now - seen <= 120.0)
         recent_candidates = sum(1 for row in self.associator.events if row.get("status") == "network_candidate")
+        with self.pending_s_lock:
+            pending_s_count = sum(len(rows) for rows in self.pending_s_candidates.values())
         self.emit({
             "type": "telemetry", "mode": self.mode,
             "tracePackets": self.trace_packets_received,
+            "pendingSPhaseCandidates": pending_s_count,
             "unmappedTracePackets": self.unmapped_trace_packets,
             "activeStations": active_stations,
             "detectorEvaluations": self.detector_evaluations,
@@ -3540,6 +3631,69 @@ class _AutomaticMonitorWorker:
                 continue
             if 1.0 <= delta <= 240.0:
                 return True
+        return False
+
+    def _publish_detected_pick(self, pick: dict[str, Any]) -> bool:
+        """Publish one unique, unconfirmed phase pick to the network associator."""
+        when = parse_utc(pick["time"]).timestamp()
+        signature = f"{pick['network']}.{pick['station']}.{pick['phase']}.{round(when / 3)}"
+        if signature in self.pick_signatures:
+            return False
+        if len(self.pick_signatures) > 5000:
+            self.pick_signatures.clear()
+        self.pick_signatures.add(signature)
+        self.detected_pick_count += 1
+        self.emit({"type": "pick", "pick": pick})
+        self.associator.add(pick)
+        return True
+
+    def _queue_pending_s_candidate(self, pick: dict[str, Any]) -> None:
+        """Retain a horizontal onset until a matching preceding P pick is known."""
+        key = (str(pick["network"]), str(pick["station"]))
+        epoch = parse_utc(pick["time"]).timestamp()
+        with self.pending_s_lock:
+            rows = [row for row in self.pending_s_candidates.get(key, [])
+                    if epoch - parse_utc(row["time"]).timestamp() <= 300.0
+                    and abs(epoch - parse_utc(row["time"]).timestamp()) > 5.0]
+            rows.append(pick)
+            self.pending_s_candidates[key] = rows[-8:]
+
+    def _flush_pending_s_candidates(self, network: str, station: str, p_epoch: float) -> int:
+        """Release pending horizontal picks only when they follow P plausibly."""
+        key = (str(network), str(station))
+        ready: list[dict[str, Any]] = []
+        with self.pending_s_lock:
+            rows = self.pending_s_candidates.get(key, [])
+            for row in rows:
+                s_epoch = parse_utc(row["time"]).timestamp()
+                delta = s_epoch - p_epoch
+                if 1.0 <= delta <= 240.0:
+                    ready.append(row)
+                # Pending entries are consumed on the first P evaluation for
+                # that station. Onsets at/before P are likely P energy/noise;
+                # onsets more than 240 s after P are outside the accepted S-P gate.
+            self.pending_s_candidates.pop(key, None)
+        published = 0
+        for row in ready:
+            if self._publish_detected_pick(row):
+                published += 1
+        return published
+
+    def _handle_s_phase_candidate(self, pick: dict[str, Any]) -> bool:
+        """Accept S after a known P, or hold it until channel ordering is resolved."""
+        network, station = pick["network"], pick["station"]
+        s_epoch = parse_utc(pick["time"]).timestamp()
+        with self.associator._lock:
+            station_picks = [row for row in self.associator.picks
+                             if row.get("phase") == "P"
+                             and (row.get("network"), row.get("station")) == (network, station)]
+        if station_picks:
+            if self._has_observed_p_before_s(network, station, s_epoch):
+                return self._publish_detected_pick(pick)
+            # A P is already known, but this onset is at/before P or outside
+            # the accepted S-P window. It is not kept as a pending S.
+            return False
+        self._queue_pending_s_candidate(pick)
         return False
 
     def _process_trace(self, trace):
@@ -3599,32 +3753,24 @@ class _AutomaticMonitorWorker:
                     phase = "P" if comp == "Z" else "S"
                     self.detector_evaluations += 1
                     candidate = detect_recent_candidate(
-                        analysis_trace, phase, recent_seconds=150.0,
+                        analysis_trace, phase, recent_seconds=(240.0 if phase == "S" else 150.0),
                         sta_seconds=self.settings["staSeconds"], lta_seconds=self.settings["ltaSeconds"],
                         trigger_on=self.settings["triggerOn"], trigger_off=self.settings["triggerOff"],
                     )
-                    if candidate and phase == "S":
-                        # Do not interpret a horizontal first arrival as S. Wait
-                        # until this station has a preceding vertical P candidate.
-                        s_epoch = parse_utc(candidate["time"]).timestamp()
-                        if not self._has_observed_p_before_s(net, sta, s_epoch):
-                            candidate = None
                     if candidate and float(candidate.get("candidateRatio", 0)) >= self.settings["minimumCandidateRatio"]:
                         self.detector_candidates += 1
-                        when = parse_utc(candidate["time"]).timestamp()
-                        sig = f"{net}.{sta}.{phase}.{round(when / 3)}"
-                        if sig not in self.pick_signatures:
-                            if len(self.pick_signatures) > 5000:
-                                self.pick_signatures.clear()
-                            self.pick_signatures.add(sig)
-                            self.detected_pick_count += 1
-                            pick = {
-                                **candidate, "network": net, "station": sta,
-                                "latitude": meta["latitude"], "longitude": meta["longitude"],
-                                "elevation": meta.get("elevation", 0), "confirmed": False,
-                            }
-                            self.emit({"type": "pick", "pick": pick})
-                            self.associator.add(pick)
+                        pick = {
+                            **candidate, "network": net, "station": sta,
+                            "latitude": meta["latitude"], "longitude": meta["longitude"],
+                            "elevation": meta.get("elevation", 0), "confirmed": False,
+                        }
+                        if phase == "S":
+                            # SeedLink/FDSN channels are not guaranteed to be
+                            # processed in Z-before-horizontal order. Hold this
+                            # candidate briefly if P is not in the associator yet.
+                            self._handle_s_phase_candidate(pick)
+                        elif self._publish_detected_pick(pick):
+                            self._flush_pending_s_candidates(net, sta, parse_utc(pick["time"]).timestamp())
                 except Exception as exc:
                     # Do not silently swallow a failed detection pass. Throttle
                     # messages per channel but retain total counters for diagnosis.
@@ -3867,7 +4013,7 @@ class _AutomaticMonitorWorker:
                     if empty_cycles_since_availability == 1 or empty_cycles_since_availability % 4 == 0:
                         avail_start = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                         avail_end = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                        last_availability = _query_fdsn_availability(stations[:24], avail_start, avail_end, timeout=(5, 18))
+                        last_availability = _query_fdsn_availability(stations[:8], avail_start, avail_end, timeout=(5, 18), max_requests=16)
                     availability_diagnostic = last_availability
                     if next_delay > effective_delay:
                         message = (f"DataSelect no entregó muestras en la ventana UTC (retardo {effective_delay} s; "

@@ -204,6 +204,7 @@ function renderDebugRuntimeStats(data = state.monitor.telemetry || {}) {
     ["Estaciones recibiendo", Number(data.activeStations || 0)],
     ["Evaluaciones del detector", Number(data.detectorEvaluations || 0).toLocaleString("es-CL")],
     ["Fases candidatas", Number(data.detectedPicks || 0)],
+    ["Fases S pendientes de P", Number(data.pendingSPhaseCandidates || 0)],
     ["Asociaciones", Number(data.networkCandidates || 0)],
     ["Errores de procesamiento", Number(data.processingErrors || 0)],
     ["Último dato UTC", data.lastDataUTC ? fmtTime(data.lastDataUTC) : "Sin muestras"],
@@ -267,17 +268,19 @@ async function checkAcquisitionDiagnostics() {
       pill("DataSelect API", !!svc.dataselect?.ok, svc.dataselect?.version || svc.dataselect?.error || "no probado"),
       pill("Availability API", !!svc.availability?.ok, svc.availability?.version || svc.availability?.error || "no probado"),
       pill("Red", !!net.ok, `${Number(net.selected?.length || 0)} estaciones seleccionadas · ${Number(net.activeInMonitor || 0)} reportadas activas`),
-      pill("Archivo", !!avail.ok && Number(avail.spanCount || 0) > 0, `${Number(avail.spanCount || 0)} segmentos · último ${avail.latestEndUTC || avail.error || "sin segmentos"}`),
+      pill("Archivo", !!avail.ok && Number(avail.spanCount || 0) > 0,
+        `${Number(avail.spanCount || 0)} segmentos · ${Number(avail.queriedSelections || 0)} selecciones GET · último ${avail.latestEndUTC || avail.error || "sin segmentos"}`),
       pill("MiniSEED", !!ds.ok, `${Number(ds.traceCount || 0)} trazas · ${Number(ds.sampleCount || 0).toLocaleString("es-CL")} muestras`),
       pill("SeedLink TCP", !!data.seedlink?.ok, data.seedlink?.message || data.seedlink?.error || "sin respuesta"),
     ];
     host.innerHTML = `<div class="debug-source-status">${svcRows.join("")}</div><p>${escapeHtml(ds.message || "Sin resultado de DataSelect.")}</p>`;
     pushDebugMessage(data.ok ? "info" : "error", `Prueba real de adquisición: ${ds.traceCount || 0} trazas / ${ds.sampleCount || 0} muestras; Availability=${avail.spanCount ?? "sin dato"} segmentos; SeedLink TCP=${data.seedlink?.ok ? "abierto" : "cerrado"}.`);
     (ds.errors || []).slice(0, 8).forEach(item => pushDebugMessage("error", `Adquisición ${item.station || "CSN"}: ${item.message}`));
+    (avail.errors || []).slice(0, 8).forEach(item => pushDebugMessage("error", `Availability ${item.selection || "CSN"}: ${item.message}`));
     if (!data.ok && avail.spanCount > 0) {
       pushDebugMessage("warning", `El archivo reporta cobertura hasta ${avail.latestEndUTC || "una fecha no identificada"}, pero DataSelect no devolvió MiniSEED utilizable.`);
-    } else if (!data.ok && avail.ok) {
-      pushDebugMessage("warning", "Availability no encontró segmentos para las estaciones seleccionadas en los últimos 30 minutos. No hay evidencia de muestras recientes para esas estaciones.");
+    } else if (avail.ok && Number(avail.spanCount || 0) === 0) {
+      pushDebugMessage("warning", "Availability respondió correctamente, pero no encontró segmentos en las selecciones consultadas durante los últimos 30 minutos.");
     }
     renderDebugLog();
   } catch (error) {
@@ -1451,8 +1454,11 @@ function handleMonitorMessage(message) {
     renderMap();
     const count = Number(candidate.stationCount || 0);
     const pCount = Number(candidate.pCount || count);
-    pushDebugMessage("event", `Posible actividad asociada: ${count} estaciones · ${pCount} fases P · ID ${candidate.id}.`);
-    setStatus("monitorStatus", `POSIBLE ACTIVIDAD SÍSMICA: ${count} estaciones con fase P compatible. Esperando más fases para localizar.`, "success");
+    const attemptMessage = candidate.locationAttempt?.message || (count >= 3
+      ? "Intentando epicentro preliminar con profundidad fijada a 10 km; la profundidad real requiere fases S observadas."
+      : "Esperando más estaciones con llegadas P compatibles.");
+    pushDebugMessage("event", `Posible actividad asociada: ${count} estaciones · ${pCount} fases P · ${attemptMessage} · ID ${candidate.id}.`);
+    setStatus("monitorStatus", `POSIBLE ACTIVIDAD SÍSMICA: ${count} estaciones con fase P compatible. ${attemptMessage}`, "success");
     if (isNewCandidate) toast(`Posible sismo: detecciones compatibles en ${count} estaciones.`);
     return;
   }
@@ -1515,8 +1521,11 @@ function handleMonitorMessage(message) {
       picks: Number(message.picks || 0),
     };
     updateAssociationOverlay();
-    if (message.status === "debil") {
-      setStatus("monitorStatus", `${message.message} (${message.stations} estaciones, ${message.picks} llegadas).`, "");
+    if (["localizando", "sin_solucion", "debil"].includes(message.status)) {
+      const level = message.status === "localizando" ? "info" : "warning";
+      pushDebugMessage(level, message.message || `Estado de localización: ${message.status}.`);
+      if (state.debugMode) renderDebugLog();
+      setStatus("monitorStatus", message.message || "La asociación está en evaluación.", message.status === "localizando" ? "success" : "");
     }
     return;
   }
@@ -1718,7 +1727,9 @@ function renderActiveEventPanel() {
     if (diagnosticHost) diagnosticHost.innerHTML = (event.stationLocations || []).map(row =>
       `<div class="active-event-diagnostic-row"><strong>${escapeHtml(row.network)}.${escapeHtml(row.station)}</strong><span>Fases: ${escapeHtml((row.phases || []).join(" / "))}</span><small>${Number(row.latitude).toFixed(3)}°, ${Number(row.longitude).toFixed(3)}°</small></div>`
     ).join("") || "Esperando estaciones asociadas.";
-    const attempt = event.locationAttempt?.message || "El sistema detectó coherencia temporal y espacial entre las llegadas P. Aún no existe un epicentro calculado; espera fases S y más estaciones.";
+    const attempt = event.locationAttempt?.message || (Number(event.stationCount || 0) >= 3
+      ? "Hay suficientes estaciones P para intentar un epicentro preliminar con profundidad fijada a 10 km. Las fases S observadas son necesarias para estimar la profundidad real."
+      : "El sistema detectó coherencia temporal y espacial entre las llegadas P. Esperando más estaciones para intentar una solución horizontal.");
     $("activeEventMagState").textContent = `${attempt} Esta alerta indica actividad candidata, no un terremoto confirmado.`;
     $("activeEventCenter").disabled = false;
     $("activeEventCenter").onclick = () => focusMapOnEvent(event.id);

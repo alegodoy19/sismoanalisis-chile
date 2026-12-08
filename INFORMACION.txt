@@ -7,7 +7,7 @@ scipy>=1.15,<2
 obspy>=1.5.2,<1.6
 
 # -----------------------------------------------------------------------------
-# INFORMACION DEL SISTEMA
+# INFORMACION DEL SISTEMA — v1.3
 # -----------------------------------------------------------------------------
 # Aplicacion web de monitoreo y analisis sismologico centrada en Chile.
 # El mapa muestra estaciones, senales detectadas, asociaciones de red y eventos
@@ -32,6 +32,11 @@ obspy>=1.5.2,<1.6
 # DETECCION Y ALERTAS
 # - El detector analiza componentes verticales para candidatos P y horizontales
 #   para candidatos S mediante STA/LTA acumulativo, histeresis y refinamiento AIC.
+# - Si un canal horizontal se procesa antes que el vertical de su misma estación,
+#   el posible S queda en una cola temporal; solo se publica si luego aparece un P
+#   precedente y el intervalo S-P es de 1 a 240 s. Los casos no compatibles se descartan.
+# - Las ventanas de candidatos S alcanzan 240 s para cubrir diferencias S-P mayores
+#   en una red nacional; los candidatos siguen siendo observaciones automáticas sin confirmar.
 # - Valores iniciales: STA 0,5 s; LTA 8 s; disparo 2,2; apagado 1,15; razon minima 2,2.
 # - Una llegada individual se muestra como senal detectada en una estacion; NO se
 #   etiqueta como sismo ni como evento de red confirmado.
@@ -65,9 +70,13 @@ obspy>=1.5.2,<1.6
 # - Con dos estaciones se intenta profundidad libre solo si ambas tienen P y S
 #   observadas (cuatro llegadas); se conserva grado muy bajo de confianza. Si solo
 #   hay una S, se fija profundidad de prueba a 10 km y se identifica como no medida.
-# - Con tres o mas estaciones y suficientes fases P/S intenta resolver latitud,
-#   longitud, profundidad y tiempo de origen sin fijarla. Con P solamente, o fases
-#   insuficientes, entrega ubicacion horizontal preliminar y fija profundidad a 10 km.
+# - Con tres o mas estaciones P puede intentar una ubicacion horizontal preliminar
+#   con profundidad fijada a 10 km; esa profundidad NO es una medicion.
+# - Con tres o mas estaciones, al menos tres P y al menos una S observada, intenta
+#   resolver latitud, longitud, profundidad y tiempo de origen sin fijarla, sujeto a
+#   la geometria y calidad de los residuos. Las fases S nunca se inventan.
+# - La cola temporal de S evita perder una posible fase por el orden de llegada de
+#   los paquetes de canales verticales y horizontales.
 # - Se revisan residuos, RMS, GAP azimutal, convergencia, condicion numerica y
 #   limites de busqueda. Una asociacion puede existir aunque no logre localizarse.
 # - Si falta S observada, TauP puede orientar una ventana espectral/amplitud teorica;
@@ -114,6 +123,8 @@ obspy>=1.5.2,<1.6
 # - GET /api/health/sources: conectividad de servicios FDSN y prueba TCP SeedLink.
 # - GET /api/diagnostics/acquisition: prueba real de Availability y descarga MiniSEED
 #   desde el servidor desplegado; separa conectividad, cobertura y lectura de trazas.
+#   Availability se consulta mediante GET individual por estación/ubicación/canales,
+#   con límite de solicitudes y detalle de errores por selección.
 # - GET /api/monitor/config: configuracion efectiva del motor.
 # - GET /api/magnitude/wphase/status: diagnostico del catalogo W-phase.
 # - GET /api/stations: inventario manual de estaciones.

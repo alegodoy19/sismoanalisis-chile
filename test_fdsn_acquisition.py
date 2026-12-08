@@ -73,14 +73,16 @@ class FDSNAcquisitionTests(unittest.TestCase):
         self.assertEqual(spans[0]["end"], "2026-12-08T00:03:00")
 
     def test_availability_query_handles_http_204_as_empty_coverage(self):
-        with patch("app.requests.post", return_value=FakeResponse(204)) as mocked:
+        with patch("app.requests.get", return_value=FakeResponse(204)) as mocked, \
+             patch("app.requests.post") as post_mock:
             result = _query_fdsn_availability(
                 [self.station()], "2026-12-08T00:00:00Z", "2026-12-08T00:03:00Z"
             )
         self.assertTrue(result["ok"])
         self.assertEqual(result["spanCount"], 0)
-        self.assertEqual(mocked.call_count, 1)
-        self.assertIn("format=text", mocked.call_args.kwargs["data"])
+        self.assertEqual(mocked.call_count, 2)
+        self.assertFalse(post_mock.called)
+        self.assertEqual(mocked.call_args.kwargs["params"]["format"], "text")
 
 
 if __name__ == "__main__":
