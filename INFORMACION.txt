@@ -27,13 +27,13 @@ obspy>=1.5.2,<1.6
 # DETECCION Y ALERTAS
 # - El detector analiza componentes verticales para candidatos P y horizontales
 #   para candidatos S mediante STA/LTA acumulativo, histeresis y refinamiento AIC.
-# - Valores iniciales: STA 0,5 s; LTA 8 s; disparo 2,8; apagado 1,1; razon minima 2,8.
+# - Valores iniciales: STA 0,5 s; LTA 8 s; disparo 2,2; apagado 1,15; razon minima 2,2.
 # - Una llegada individual se muestra como senal detectada en una estacion; NO se
 #   etiqueta como sismo ni como evento de red confirmado.
 # - Dos o mas llegadas P en estaciones distintas, temporal y espacialmente
 #   compatibles, generan una alerta visible de POSIBLE ACTIVIDAD SISMICA antes de
 #   esperar fase S o calcular el hipocentro.
-# - La ventana de asociacion nacional por defecto es 600 s y admite 120-720 s, para
+# - La ventana de asociacion nacional por defecto es 600 s y admite 120-1500 s, para
 #   conservar el movimiento de primeras llegadas entre el norte y sur de Chile.
 # - Los eventos candidatos permanecen visibles aunque la localizacion falle o
 #   resulte debil; se adjunta diagnostico de RMS, GAP y estabilidad.
@@ -84,6 +84,9 @@ obspy>=1.5.2,<1.6
 #   compatible en tiempo y ubicacion. La aplicacion no ejecuta inversion W-phase propia.
 # - ML, Mw y Mww son metodos distintos. Una Mw Brune nunca se etiqueta como Mww.
 # - Los calculos preliminares no son magnitudes oficiales ni deben usarse como alerta.
+# El modo normal oculta telemetria, trazas y estados de estaciones; el boton Detras del sistema los revela.
+# El monitor registra paquetes recibidos, paquetes sin correspondencia de inventario, evaluaciones STA/LTA,
+# picks, asociaciones y errores. Si el respaldo FDSN falla al iniciar, el error se envia por WebSocket.
 #
 # INTERFAZ Y CONFIGURACION
 # - El mapa satelital/topografico es el centro operativo; muestra estaciones y marcas

@@ -741,3 +741,113 @@ body[data-theme="dark"] .active-event-card.candidate-active{border-color:#806331
 .monitor-event-card.station-trigger .monitor-event-coords{color:#f9e5b5}
 body[data-theme="light"] .monitor-event-card.station-trigger{background:#fff9e9;border-color:#ead7a8}
 body[data-theme="light"] .monitor-event-card.station-trigger .monitor-event-top strong,body[data-theme="light"] .monitor-event-card.station-trigger .monitor-event-coords{color:#8a5b12}
+
+/* Default operational view: event data only. Technical telemetry is hidden until requested. */
+.debug-only{display:none!important}
+body:not(.debug-mode) .national-dashboard{grid-template-columns:minmax(0,1fr) minmax(280px,330px);min-height:calc(100vh - 250px);gap:14px}
+body:not(.debug-mode) .map-workspace{min-height:calc(100vh - 250px);display:flex;flex-direction:column;padding:14px}
+body:not(.debug-mode) .map-stage{flex:1;height:auto;min-height:max(560px,calc(100vh - 340px));border-radius:12px}
+body:not(.debug-mode) .map-stage .network-map{height:100%;min-height:max(560px,calc(100vh - 340px))}
+body:not(.debug-mode) .dashboard-rail{min-height:calc(100vh - 250px);grid-template-rows:minmax(0,1fr);gap:0}
+body:not(.debug-mode) .event-rail-panel{display:flex;flex-direction:column;min-height:0;height:100%;padding:15px}
+body:not(.debug-mode) .event-rail-panel .monitor-event-list{flex:1;max-height:none;overflow:auto;display:flex;flex-direction:column;gap:9px}
+body:not(.debug-mode) .monitor-empty.event-empty-state{min-height:240px;display:flex;flex:1;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:10px;background:transparent;border:0;color:#96aab2}
+body:not(.debug-mode) .event-empty-state .event-empty-symbol{font-size:34px;color:#5c8c91;line-height:1}
+body:not(.debug-mode) .event-empty-state strong{font-size:12px;font-weight:700;color:#d9e5e8;letter-spacing:.01em}
+body:not(.debug-mode) .event-empty-state span:last-child{max-width:230px;font-size:9px;line-height:1.6;color:#8da3ad}
+body:not(.debug-mode) .map-live-stamp{right:14px;top:14px;padding:8px 11px;border-radius:8px;font-size:7px;letter-spacing:.12em}
+body:not(.debug-mode) .map-workspace .map-toolbar{padding:2px 3px 12px}
+body:not(.debug-mode) .map-workspace .map-title-block .section-index{font-size:7px}
+body:not(.debug-mode) .map-workspace .map-title-block h2{font-size:16px}
+body:not(.debug-mode) .map-footline{display:flex;justify-content:space-between;gap:8px}
+body:not(.debug-mode) .monitor-disclaimer{margin:8px 2px 10px;font-size:7px}
+body:not(.debug-mode) .monitor-commandbar{margin:0 0 12px;padding:12px 16px;min-height:64px;border-radius:11px}
+body:not(.debug-mode) .monitor-command-title strong{font-size:10px}
+body:not(.debug-mode) .monitor-command-title small{display:none}
+body:not(.debug-mode) .monitor-commandbar .monitor-buttons{gap:7px}
+body:not(.debug-mode) .monitor-commandbar .button{height:34px;min-width:112px}
+body:not(.debug-mode) .intro-row{margin-bottom:14px}
+body:not(.debug-mode) .intro-row h1{font-size:clamp(28px,3vw,38px)}
+body:not(.debug-mode) .intro-copy{max-width:680px;font-size:10px}
+body:not(.debug-mode) .app-footer{margin-top:10px}
+
+/* Diagnostic mode restores the network, waveforms, station inspector and internal logs. */
+body.debug-mode .pipeline{display:flex!important}
+body.debug-mode #monitorStatus{display:block!important}
+body.debug-mode .monitor-mode-line{display:grid!important}
+body.debug-mode .monitor-kpis{display:grid!important}
+body.debug-mode #monitorNetworkSummary{display:block!important}
+body.debug-mode .station-threshold-control{display:grid!important}
+body.debug-mode .map-live-legend{display:flex!important}
+body.debug-mode .map-association-overlay{display:block!important}
+body.debug-mode .active-event-diagnostics{display:block!important}
+body.debug-mode .station-inspector-card:not(.hidden){display:block!important}
+body.debug-mode .network-rail-panel:not(.hidden),body.debug-mode .traces-rail-panel:not(.hidden){display:block!important}
+body.debug-mode .debug-console{display:block!important}
+body.debug-mode .advanced-tools{display:block!important}
+body.debug-mode .national-dashboard{grid-template-columns:minmax(0,1fr) minmax(300px,350px);min-height:690px}
+body.debug-mode .map-workspace{min-height:690px}
+body.debug-mode .map-stage,body.debug-mode .map-stage .network-map{min-height:620px}
+body.debug-mode .dashboard-rail{grid-template-rows:minmax(220px,1.05fr) minmax(190px,.9fr) minmax(190px,.9fr);min-height:690px}
+.debug-toggle{white-space:nowrap}
+.topbar-right .debug-toggle{border-color:#3d5967;background:#152c39;color:#bed2d7}
+.topbar-right .debug-toggle[aria-pressed="true"]{background:#21483f;border-color:#3e8874;color:#a9ecd2}
+.debug-console{margin:12px 0;padding:14px;background:#0f202c;border:1px solid #294452;border-radius:12px;color:#dce8eb;box-shadow:0 8px 22px rgba(0,0,0,.12)}
+.debug-source-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0;padding:10px;background:#132a37;border:1px solid #294653;border-radius:8px}
+.debug-source-status{display:flex;flex-wrap:wrap;gap:6px;font-size:8px;color:#a8bac1;line-height:1.5}
+.debug-source-pill{padding:4px 7px;border-radius:5px;font:600 7px var(--mono);letter-spacing:.04em}
+.debug-source-pill.ok{background:#173e35;color:#8fe0bf}
+.debug-source-pill.fail{background:#442d2c;color:#f0a59b}
+.debug-runtime-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin:10px 0}
+.debug-runtime-cell{display:grid;gap:4px;min-width:0;padding:9px 10px;background:#122936;border:1px solid #294552;border-radius:7px}
+.debug-runtime-cell small{font:600 6px var(--mono);text-transform:uppercase;letter-spacing:.08em;color:#7f9ca8}
+.debug-runtime-cell strong{font:600 10px var(--mono);color:#d8e7eb;overflow-wrap:anywhere}
+.debug-log-list{display:grid;gap:5px;max-height:310px;overflow:auto;margin-top:8px}
+.debug-log-row{display:grid;grid-template-columns:100px 58px minmax(0,1fr);align-items:start;gap:9px;padding:7px 9px;background:#122936;border:1px solid #263f4c;border-radius:6px;font-size:8px;color:#b6c7ce}
+.debug-log-row time{font:8px var(--mono);color:#77909c}
+.debug-log-row strong{font:700 7px var(--mono);color:#8ab9b2}
+.debug-log-row.error strong{color:#f19a8e}
+.debug-log-row.warning strong{color:#e8bf77}
+.debug-log-row span{line-height:1.45;overflow-wrap:anywhere}
+
+body[data-theme="light"]:not(.debug-mode) .event-empty-state strong{color:#27414b}
+body[data-theme="light"]:not(.debug-mode) .event-empty-state span:last-child{color:#718892}
+body[data-theme="light"] .debug-console{background:#f7fafb;border-color:#d8e3e7;color:#203843}
+body[data-theme="light"] .debug-source-row,body[data-theme="light"] .debug-runtime-cell{background:#fff;border-color:#dce6ea}
+body[data-theme="light"] .debug-source-status{color:#596f79}
+body[data-theme="light"] .debug-runtime-cell small{color:#6e8791}
+body[data-theme="light"] .debug-runtime-cell strong{color:#253f49}
+body[data-theme="light"] .debug-log-row{background:#fff;border-color:#e0e8eb;color:#526b75}
+body[data-theme="light"] .debug-log-row time{color:#718891}
+body[data-theme="light"] .topbar-right .debug-toggle{background:#eef4f5;color:#3e5a64;border-color:#c8d9de}
+body[data-theme="light"] .topbar-right .debug-toggle[aria-pressed="true"]{background:#def3e9;color:#1e604d;border-color:#a7d8c6}
+
+@media(max-width:1050px){
+  body:not(.debug-mode) .national-dashboard{grid-template-columns:minmax(0,1fr) 295px}
+  body:not(.debug-mode) .map-workspace{min-height:650px}
+  body:not(.debug-mode) .map-stage,body:not(.debug-mode) .map-stage .network-map{min-height:590px}
+  .debug-runtime-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:820px){
+  body:not(.debug-mode) .national-dashboard{grid-template-columns:1fr;min-height:0}
+  body:not(.debug-mode) .map-workspace{min-height:0}
+  body:not(.debug-mode) .map-stage,body:not(.debug-mode) .map-stage .network-map{height:68vh;min-height:500px}
+  body:not(.debug-mode) .dashboard-rail{min-height:250px;grid-template-rows:minmax(220px,1fr)}
+  body.debug-mode .national-dashboard{grid-template-columns:1fr}
+  body.debug-mode .map-workspace{min-height:0}
+  body.debug-mode .map-stage,body.debug-mode .map-stage .network-map{height:560px;min-height:560px}
+  body.debug-mode .dashboard-rail{grid-template-columns:1fr 1fr;grid-template-rows:auto;min-height:0}
+  body.debug-mode .event-rail-panel{grid-column:1/-1;min-height:220px}
+  .debug-source-row{align-items:flex-start;flex-direction:column}
+}
+@media(max-width:600px){
+  body:not(.debug-mode) .map-toolbar{display:flex;align-items:center;flex-direction:row;justify-content:space-between;gap:6px}
+  body:not(.debug-mode) .map-toolbar h2{font-size:13px}
+  body:not(.debug-mode) .map-stage,body:not(.debug-mode) .map-stage .network-map{height:65vh;min-height:450px}
+  body:not(.debug-mode) .map-live-stamp{top:auto;bottom:12px;right:10px}
+  body.debug-mode .dashboard-rail{grid-template-columns:1fr}
+  body.debug-mode .event-rail-panel{grid-column:auto}
+  .debug-runtime-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .debug-log-row{grid-template-columns:76px 48px minmax(0,1fr);gap:6px}
+  .topbar-right .debug-toggle{font-size:7px;padding:0 7px}
+}

@@ -226,10 +226,21 @@ def health_sources():
     with ThreadPoolExecutor(max_workers=3) as pool:
         for name, result in pool.map(lambda item: probe(*item), targets.items()):
             checks[name] = result
+    seedlink_check = {
+        "ok": False, "host": SEEDLINK_HOST, "port": SEEDLINK_PORT,
+        "note": "Prueba TCP del endpoint candidato; no confirma que el CSN ofrezca acceso SeedLink externo.",
+    }
+    try:
+        with socket.create_connection((SEEDLINK_HOST, SEEDLINK_PORT), timeout=2.5):
+            seedlink_check["ok"] = True
+            seedlink_check["message"] = "Conexión TCP aceptada; aún debe verificarse la entrega de paquetes y suscripciones."
+    except OSError as exc:
+        seedlink_check["error"] = str(exc)[:180]
+    checks["seedlinkCandidate"] = seedlink_check
     return {
         "ok": True,
         "app": "SismoAnálisis Chile",
-                "source": "CSN FDSN Web Services",
+        "source": "CSN FDSN Web Services + prueba TCP SeedLink candidata",
         "csnConnected": checks["station"]["ok"] and checks["dataselect"]["ok"],
         "services": checks,
         "station_service": STATION_URL,
@@ -1253,10 +1264,10 @@ DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
     "filterHighHz": 10.0,
     "staSeconds": 0.5,
     "ltaSeconds": 8.0,
-    "triggerOn": 2.8,
-    "triggerOff": 1.1,
-    "minimumCandidateRatio": 2.8,
-    "associationWindowSeconds": 600,
+    "triggerOn": 2.2,
+    "triggerOff": 1.15,
+    "minimumCandidateRatio": 2.2,
+    "associationWindowSeconds": 900,
     "maximumRmsSeconds": 2.5,
     "maximumAzimuthalGapDegrees": 270.0,
     "magnitudeSwitchThreshold": 4.5,
@@ -1282,13 +1293,13 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     integer_ranges = {
         "maxSeedLinkStations": (2, 64), "maxFdsnStations": (2, 48),
         "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 180),
-        "fdsnDelaySeconds": (5, 45), "associationWindowSeconds": (120, 720),
+        "fdsnDelaySeconds": (5, 45), "associationWindowSeconds": (120, 1500),
     }
     float_ranges = {
         "filterLowHz": (0.05, 5.0), "filterHighHz": (1.0, 20.0),
         "staSeconds": (0.2, 2.0), "ltaSeconds": (4.0, 30.0),
-        "triggerOn": (2.0, 10.0), "triggerOff": (1.0, 4.0),
-        "minimumCandidateRatio": (2.5, 10.0), "maximumRmsSeconds": (0.8, 4.0),
+        "triggerOn": (1.8, 10.0), "triggerOff": (1.0, 4.0),
+        "minimumCandidateRatio": (1.8, 10.0), "maximumRmsSeconds": (0.8, 4.0),
         "maximumAzimuthalGapDegrees": (120.0, 300.0), "magnitudeSwitchThreshold": (3.5, 6.5),
     }
     for key, (low, high) in integer_ranges.items():
@@ -1747,7 +1758,7 @@ class _AutoNetworkAssociator:
         self.magnitude_callback = magnitude_callback
         self.min_stations = max(2, min(20, int(min_stations)))
         self.max_stations = max(self.min_stations, min(MAX_EVENT_STATIONS, int(max_stations)))
-        self.association_window_seconds = max(120, min(720, int(association_window_seconds)))
+        self.association_window_seconds = max(120, min(1500, int(association_window_seconds)))
         self.maximum_rms_seconds = max(0.8, min(4.0, float(maximum_rms_seconds)))
         self.maximum_gap_degrees = max(120.0, min(300.0, float(maximum_gap_degrees)))
         self.magnitude_switch_threshold = max(3.5, min(6.5, float(magnitude_switch_threshold)))
@@ -2219,6 +2230,34 @@ def merge_waveform_buffer(existing: dict[str, Any] | None, data: np.ndarray,
     return merged
 
 
+def _build_fdsn_bulk_batches(
+    stations: list[dict[str, Any]], start_iso: str, end_iso: str,
+    stations_per_batch: int = 8,
+) -> list[dict[str, Any]]:
+    """Build bounded FDSN POST requests to avoid one oversized all-network query."""
+    size = max(1, min(16, int(stations_per_batch)))
+    batches: list[dict[str, Any]] = []
+    for offset in range(0, len(stations), size):
+        station_group = stations[offset:offset + size]
+        lines: list[str] = []
+        ids: list[str] = []
+        for station in station_group:
+            net = str(station.get("network", "")).strip()
+            sta = str(station.get("station", "")).strip()
+            if not net or not sta:
+                continue
+            ids.append(f"{net}.{sta}")
+            for channel in station.get("channels", []):
+                code = str(channel.get("channel", "")).strip().upper()
+                if len(code) != 3:
+                    continue
+                location = str(channel.get("location", "")).strip() or "--"
+                lines.append(f"{net} {sta} {location} {code} {start_iso} {end_iso}")
+        if lines:
+            batches.append({"stationIds": ids, "lines": lines, "body": "\n".join(lines)})
+    return batches
+
+
 class _AutomaticMonitorWorker:
     """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
     def __init__(self, out_queue: queue.Queue, min_stations: int = 2, max_stations: int = MAX_EVENT_STATIONS,
@@ -2263,7 +2302,14 @@ class _AutomaticMonitorWorker:
         # Live acquisition and detector observability. These counters distinguish
         # "no earthquake detected" from "no waveform is reaching the detector".
         self.trace_packets_received = 0
+        self.unmapped_trace_packets = 0
         self.detected_pick_count = 0
+        self.detector_evaluations = 0
+        self.detector_candidates = 0
+        self.processing_errors = 0
+        self.last_processing_error = ""
+        self.last_packet_utc = ""
+        self.last_unmapped_trace = ""
         self.active_station_last_seen: dict[tuple[str, str], float] = {}
         self.last_telemetry_emit = 0.0
         self.last_seedlink_trace_monotonic: float | None = None
@@ -2360,7 +2406,14 @@ class _AutomaticMonitorWorker:
                     f"No se pudo abrir SeedLink externo en {SEEDLINK_HOST}:{SEEDLINK_PORT} ({str(exc)[:140]}). "
                     "Se activa el respaldo automático FDSN DataSelect; no es un flujo continuo."
                 )})
-        self._run_fdsn_fallback()
+        try:
+            self._run_fdsn_fallback()
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                self.emit({"type": "error", "message": (
+                    "El respaldo FDSN no pudo iniciar o continuar: "
+                    f"{exc.__class__.__name__}: {str(exc)[:220]}"
+                )})
 
     def _close_seedlink_connection(self):
         """Interrupt a blocked SeedLink read without stopping the FDSN fallback."""
@@ -2505,7 +2558,9 @@ class _AutomaticMonitorWorker:
         try:
             self._process_trace(trace)
         except Exception as exc:
-            self.emit({"type": "status", "status": "processing_warning", "message": f"No se pudo procesar una traza: {str(exc)[:140]}"})
+            self.processing_errors += 1
+            self.last_processing_error = f"No se pudo procesar una traza: {str(exc)[:180]}"
+            self.emit({"type": "status", "status": "processing_warning", "message": self.last_processing_error})
 
     def _start_event_magnitude(self, event: dict[str, Any]):
         """Queue the latest event revision; cancel a scheduled retry if a new revision arrives."""
@@ -3143,6 +3198,49 @@ class _AutomaticMonitorWorker:
             self.emit({"type": "magnitude", "eventId": event_id, "magnitude": magnitude})
             return magnitude
 
+    def _emit_telemetry_if_due(self, last_data_utc: str | None = None):
+        now = time.time()
+        if now - self.last_telemetry_emit < 10.0:
+            return
+        self.last_telemetry_emit = now
+        active_stations = sum(1 for seen in self.active_station_last_seen.values() if now - seen <= 120.0)
+        recent_candidates = sum(1 for row in self.associator.events if row.get("status") == "network_candidate")
+        self.emit({
+            "type": "telemetry", "mode": self.mode,
+            "tracePackets": self.trace_packets_received,
+            "unmappedTracePackets": self.unmapped_trace_packets,
+            "activeStations": active_stations,
+            "detectorEvaluations": self.detector_evaluations,
+            "detectorCandidates": self.detector_candidates,
+            "processingErrors": self.processing_errors,
+            "lastProcessingError": self.last_processing_error,
+            "lastUnmappedTrace": self.last_unmapped_trace,
+            "detectedPicks": self.detected_pick_count,
+            "networkCandidates": recent_candidates,
+            "lastDataUTC": last_data_utc or self.last_packet_utc or None,
+            "utc": iso_utc(datetime.now(timezone.utc)),
+        })
+
+    def _has_observed_p_before_s(self, network: str, station: str, s_epoch: float) -> bool:
+        """Accept a horizontal S candidate only after a P pick at the same station.
+
+        Horizontal components can also trigger on the first P arrival. Requiring
+        a preceding vertical P pick prevents that same onset being mislabeled S.
+        The P pick is still a candidate, not an analyst-confirmed phase.
+        """
+        with self.associator._lock:
+            rows = list(self.associator.picks)
+        for row in rows:
+            if row.get("phase") != "P" or (row.get("network"), row.get("station")) != (network, station):
+                continue
+            try:
+                delta = float(s_epoch) - parse_utc(row["time"]).timestamp()
+            except Exception:
+                continue
+            if 1.0 <= delta <= 240.0:
+                return True
+        return False
+
     def _process_trace(self, trace):
         from obspy import Trace
         net = str(getattr(trace.stats, "network", ""))
@@ -3150,8 +3248,21 @@ class _AutomaticMonitorWorker:
         loc = str(getattr(trace.stats, "location", ""))
         cha = str(getattr(trace.stats, "channel", ""))
         key = (net, sta, loc, cha)
+        packet_end = iso_utc(trace.stats.endtime)
+        self.trace_packets_received += 1
+        self.last_packet_utc = packet_end
         meta = self.station_map.get((net, sta))
-        if not meta or not len(trace.data):
+        if not meta:
+            self.unmapped_trace_packets += 1
+            self.last_unmapped_trace = f"{net}.{sta}.{loc}.{cha} não existe no inventário usado nesta sessão"
+            if self.unmapped_trace_packets == 1:
+                self.emit({"type": "status", "status": "processing_warning", "message": f"Pacote recebido de {net}.{sta}.{loc}.{cha}, mas a estação não coincide com o inventário. Verifica códigos de rede/estación."})
+            self._emit_telemetry_if_due(packet_end)
+            return
+        if not len(trace.data):
+            self.processing_errors += 1
+            self.last_processing_error = f"Traza vacía: {net}.{sta}.{loc}.{cha}"
+            self._emit_telemetry_if_due(packet_end)
             return
         sr = float(trace.stats.sampling_rate)
         # Keep the long rolling archive in float32 to fit more stations/channels
@@ -3168,7 +3279,6 @@ class _AutomaticMonitorWorker:
             current_data = np.asarray(current["data"], dtype=np.float64).copy()
             current_start = current["start"]
         now = time.time()
-        self.trace_packets_received += 1
         self.active_station_last_seen[(net, sta)] = now
         comp = cha[-1:].upper()
         if len(current_data) >= int(sr * 10) and now - self.last_pick_eval.get(key, 0) >= 4:
@@ -3186,12 +3296,20 @@ class _AutomaticMonitorWorker:
                     if high > low:
                         analysis_trace.filter("bandpass", freqmin=low, freqmax=high, corners=3, zerophase=True)
                     phase = "P" if comp == "Z" else "S"
+                    self.detector_evaluations += 1
                     candidate = detect_recent_candidate(
-                        analysis_trace, phase, recent_seconds=95.0,
+                        analysis_trace, phase, recent_seconds=150.0,
                         sta_seconds=self.settings["staSeconds"], lta_seconds=self.settings["ltaSeconds"],
                         trigger_on=self.settings["triggerOn"], trigger_off=self.settings["triggerOff"],
                     )
+                    if candidate and phase == "S":
+                        # Do not interpret a horizontal first arrival as S. Wait
+                        # until this station has a preceding vertical P candidate.
+                        s_epoch = parse_utc(candidate["time"]).timestamp()
+                        if not self._has_observed_p_before_s(net, sta, s_epoch):
+                            candidate = None
                     if candidate and float(candidate.get("candidateRatio", 0)) >= self.settings["minimumCandidateRatio"]:
+                        self.detector_candidates += 1
                         when = parse_utc(candidate["time"]).timestamp()
                         sig = f"{net}.{sta}.{phase}.{round(when / 3)}"
                         if sig not in self.pick_signatures:
@@ -3208,13 +3326,14 @@ class _AutomaticMonitorWorker:
                             self.associator.add(pick)
                 except Exception as exc:
                     # Do not silently swallow a failed detection pass. Throttle
-                    # to one warning per channel so noisy feeds cannot flood the
-                    # WebSocket queue, while preserving a useful diagnosis.
+                    # messages per channel but retain total counters for diagnosis.
+                    self.processing_errors += 1
+                    self.last_processing_error = f"Detector {net}.{sta}.{cha}: {str(exc)[:180]}"
                     if key not in self._warned_processing_keys:
                         self._warned_processing_keys.add(key)
                         self.emit({
                             "type": "status", "status": "processing_warning",
-                            "message": f"Detector {net}.{sta}.{cha}: {str(exc)[:160]}",
+                            "message": self.last_processing_error,
                         })
 
         if now - self.last_trace_emit.get(key, 0) >= 8:
@@ -3254,19 +3373,9 @@ class _AutomaticMonitorWorker:
                        "triggerOn": self.settings["triggerOn"], "triggerOff": self.settings["triggerOff"],
                        "peak": peak, "lat": meta["latitude"], "lon": meta["longitude"]})
 
-        # Send a low-rate heartbeat so the interface can diagnose a quiet network
-        # (data arriving but no picks) separately from a stalled acquisition.
-        if now - self.last_telemetry_emit >= 10.0:
-            self.last_telemetry_emit = now
-            active_stations = sum(1 for seen in self.active_station_last_seen.values() if now - seen <= 120.0)
-            recent_candidates = sum(1 for row in self.associator.events if row.get("status") == "network_candidate")
-            self.emit({"type": "telemetry", "mode": self.mode,
-                       "tracePackets": self.trace_packets_received,
-                       "activeStations": active_stations,
-                       "detectedPicks": self.detected_pick_count,
-                       "networkCandidates": recent_candidates,
-                       "lastDataUTC": iso_utc(trace.stats.endtime),
-                       "utc": iso_utc(datetime.now(timezone.utc))})
+        # A low-rate heartbeat distinguishes stalled acquisition from data that
+        # reaches the detector but produces no phases or network association.
+        self._emit_telemetry_if_due(packet_end)
 
     def _run_fdsn_fallback(self):
         stations = _even_station_sample(self.stations, self.settings["maxFdsnStations"])
@@ -3275,8 +3384,9 @@ class _AutomaticMonitorWorker:
             return
         self.mode = "fdsn_poll"
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
-                   "message": (f"Respaldo FDSN automático: {len(stations)} estaciones consultadas en ventanas de "
-                               f"{self.settings["fdsnWindowSeconds"]} s cada {self.settings["fdsnPollIntervalSeconds"]} s. No es transmisión continua."),
+                   "message": (f"Respaldo FDSN automático: {len(stations)} estaciones en lotes de 8, "
+                               f"ventanas de {self.settings['fdsnWindowSeconds']} s cada "
+                               f"{self.settings['fdsnPollIntervalSeconds']} s. No es transmisión continua."),
                    "server": "CSN FDSN DataSelect"})
         from obspy import read, UTCDateTime
         while not self.stop_event.is_set():
@@ -3285,34 +3395,85 @@ class _AutomaticMonitorWorker:
             start_dt = end_dt - self.settings["fdsnWindowSeconds"]
             start_iso = datetime.fromtimestamp(start_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             end_iso = datetime.fromtimestamp(end_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            lines = []
-            for station in stations:
-                for ch in station["channels"]:
-                    location = ch["location"] if ch["location"] else "--"
-                    lines.append(f"{station['network']} {station['station']} {location} {ch['channel']} {start_iso} {end_iso}")
-            try:
-                response = HTTP.post(DATASELECT_URL, data="\n".join(lines),
-                                     headers={"Content-Type": "text/plain"}, timeout=38)
+            batches = _build_fdsn_bulk_batches(stations, start_iso, end_iso, stations_per_batch=8)
+            trace_count = 0
+            station_data: set[str] = set()
+            successful_batches = 0
+            empty_batches = 0
+            batch_errors: list[dict[str, Any]] = []
+
+            def fetch_batch(batch: dict[str, Any]):
+                # Separate HTTP calls keep a failure in one group from discarding
+                # the other groups' waveform data. At most four requests run at once.
+                response = requests.post(
+                    DATASELECT_URL,
+                    data=batch["body"],
+                    headers={"Content-Type": "text/plain", "User-Agent": "SismoAnalisisChile/monitor"},
+                    timeout=(5, 42),
+                )
                 if response.status_code == 204 or not response.content:
-                    self.emit({"type": "cycle", "status": "sin_datos", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
-                               "message": "El CSN no devolvió muestras para la ventana reciente; se reintentará."})
-                elif response.status_code >= 400:
-                    raise RuntimeError(f"CSN DataSelect HTTP {response.status_code}: {response.text[:180]}")
-                else:
-                    if self.stop_event.is_set():
-                        break
-                    stream = read(io.BytesIO(response.content), format="MSEED")
-                    stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso), pad=False, nearest_sample=False)
-                    for trace in stream:
+                    return batch, b""
+                if response.status_code >= 400:
+                    raise RuntimeError(f"FDSN HTTP {response.status_code}: {response.text[:160]}")
+                return batch, response.content
+
+            if not batches:
+                self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
+                           "message": "No se generaron solicitudes FDSN: el inventario no contiene canales SEED de tres caracteres."})
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+                    futures = {pool.submit(fetch_batch, batch): batch for batch in batches}
+                    for future in as_completed(futures):
                         if self.stop_event.is_set():
                             break
-                        self._process_trace(trace)
-                    self.emit({"type": "cycle", "status": "ok", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
-                               "traceCount": len(stream), "stationCount": len(stations),
-                               "window": {"start": start_iso, "end": end_iso}})
-            except Exception as exc:
-                self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
-                           "message": str(exc)[:220]})
+                        batch = futures[future]
+                        try:
+                            _, raw = future.result()
+                            if not raw:
+                                empty_batches += 1
+                                continue
+                            stream = read(io.BytesIO(raw), format="MSEED")
+                            stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso),
+                                        pad=False, nearest_sample=False)
+                            if not len(stream):
+                                empty_batches += 1
+                                continue
+                            successful_batches += 1
+                            for trace in stream:
+                                if self.stop_event.is_set():
+                                    break
+                                self._process_trace(trace)
+                                trace_count += 1
+                                station_data.add(f"{trace.stats.network}.{trace.stats.station}")
+                        except Exception as exc:
+                            batch_errors.append({
+                                "stations": batch.get("stationIds", [])[:8],
+                                "message": str(exc)[:200],
+                            })
+
+                if self.stop_event.is_set():
+                    break
+                if trace_count:
+                    status = "partial" if batch_errors else "ok"
+                    message = (f"{trace_count} trazas recibidas desde {len(station_data)} estaciones "
+                               f"({successful_batches}/{len(batches)} lotes correctos).")
+                    if batch_errors:
+                        message += f" {len(batch_errors)} lotes fallaron; los lotes restantes se conservaron."
+                elif batch_errors:
+                    status = "error"
+                    message = f"Ningún lote entregó trazas; {len(batch_errors)} lotes devolvieron error."
+                else:
+                    status = "sin_datos"
+                    message = "El CSN no devolvió muestras para las ventanas consultadas; se reintentará."
+                self.emit({
+                    "type": "cycle", "status": status,
+                    "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
+                    "traceCount": trace_count, "stationCount": len(stations),
+                    "stationsWithData": len(station_data),
+                    "successfulBatches": successful_batches, "totalBatches": len(batches),
+                    "emptyBatches": empty_batches, "batchErrors": batch_errors[:8],
+                    "window": {"start": start_iso, "end": end_iso}, "message": message,
+                })
             elapsed = time.monotonic() - cycle_start
             self.stop_event.wait(max(3.0, self.settings["fdsnPollIntervalSeconds"] - elapsed))
 
