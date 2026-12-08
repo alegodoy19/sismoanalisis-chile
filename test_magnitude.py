@@ -7,10 +7,15 @@ from magnitude import (
     select_magnitude_branch,
     _fft_displacement_spectrum,
     select_preferred_magnitude,
+    WOOD_ANDERSON,
 )
 
 
 class MagnitudeMethodTests(unittest.TestCase):
+    def test_wood_anderson_uses_canonical_single_zero_response(self):
+        self.assertEqual(WOOD_ANDERSON["zeros"], [0j])
+        self.assertEqual(WOOD_ANDERSON["sensitivity"], 2080.0)
+
     def test_csn_reference_amplitude_at_100km(self):
         rows = [
             {"network": "XX", "station": f"S{i}", "amplitudeMm": 0.001,

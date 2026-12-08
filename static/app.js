@@ -1583,13 +1583,17 @@ function renderActiveEventPanel() {
   panel.classList.remove("candidate-active");
   const preferred = magnitude.preferred;
   const preferredValue = preferred && magnitude[preferred]?.value != null ? Number(magnitude[preferred].value).toFixed(2) : "—";
-  $("activeEventStatus").textContent = sol.depthConstrained ? "LOCALIZACIÓN BILATERAL · BAJA CONFIANZA" : "LOCALIZACIÓN PRELIMINAR · REVISAR";
+  const eventStationCount = Number(sol.usedStations || event.stationCount || 0);
+  $("activeEventStatus").textContent = eventStationCount <= 2
+    ? (sol.depthConstrained ? "LOCALIZACIÓN CON DOS ESTACIONES · PROFUNDIDAD FIJADA" : "LOCALIZACIÓN CON DOS ESTACIONES · PROFUNDIDAD ESTIMADA · BAJA CONFIANZA")
+    : (sol.depthConstrained ? "LOCALIZACIÓN HORIZONTAL · PROFUNDIDAD FIJADA" : "LOCALIZACIÓN PRELIMINAR · REVISAR");
   $("activeEventTime").textContent = fmtTime(sol.originTime || event.detectedAt);
   $("activeEventTitle").textContent = "Epicentro preliminar";
   $("activeEventCoordinates").textContent = `${Number(sol.latitude).toFixed(3)}° · ${Number(sol.longitude).toFixed(3)}° · ${event.id}`;
   $("activeEventMagnitude").textContent = preferredValue;
   $("activeEventMagnitudeType").textContent = preferred || (magnitude.status === "processing" ? "CALCULANDO" : "MAGNITUD");
-  $("activeEventDepth").textContent = Number.isFinite(Number(sol.depthKm)) ? `${Number(sol.depthKm).toFixed(1)} km` : "—";
+  $("activeEventDepth").textContent = Number.isFinite(Number(sol.depthKm))
+    ? `${Number(sol.depthKm).toFixed(1)} km${sol.depthConstrained ? " · fijada" : ""}` : "—";
   $("activeEventStations").textContent = String(event.stationCount || 0);
   $("activeEventRms").textContent = Number.isFinite(Number(sol.rmsSeconds)) ? `${Number(sol.rmsSeconds).toFixed(2)} s` : "—";
   $("activeEventML").textContent = magnitude.ML?.value == null ? "—" : Number(magnitude.ML.value).toFixed(2);
@@ -1605,9 +1609,11 @@ function renderActiveEventPanel() {
   }
   const diag = magnitude.diagnostics || {};
   const diagnosticLine = diag.eventStations != null
-    ? ` Datos: ${diag.stationsWithWaveformBuffers || 0}/${diag.eventStations} estaciones con trazas · ${diag.responseCorrectedChannels || 0} canales con respuesta corregida · ${magnitude.stationsWithWoodAndersonAmplitude || 0} estaciones con amplitud WA.`
+    ? ` Datos: ${diag.stationsWithWaveformBuffers || 0}/${diag.eventStations} estaciones con trazas · ${diag.velocityCorrectedChannels || 0} canales VEL · ${diag.displacementCorrectedChannels || 0} canales DISP · ${magnitude.stationsWithWoodAndersonAmplitude || 0} estaciones con amplitud WA.`
     : "";
-  const weakLocationNote = sol.depthConstrained ? " Localización bilateral con profundidad fijada a 10 km; incertidumbre elevada." : "";
+  const weakLocationNote = sol.depthConstrained
+    ? " Profundidad fijada a 10 km por falta de fases suficientes; no es una profundidad medida."
+    : (eventStationCount <= 2 ? " Profundidad estimada con dos estaciones P/S; solución de muy baja confianza." : "");
   $("activeEventMagState").textContent = (magnitude.message || magnitude.ML?.message || "Magnitudes en evaluación.") + diagnosticLine + weakLocationNote;
   const diagnosticHost = $("activeEventDiagnosticRows");
   if (diagnosticHost) {
@@ -1615,10 +1621,12 @@ function renderActiveEventPanel() {
     diagnosticHost.innerHTML = rows.length ? rows.map(row => {
       const station = `${row.network || ""}.${row.station || ""}`;
       const status = row.status || "sin diagnóstico";
-      const channels = `${Number(row.channelsResponseCorrected || 0)}/${Number(row.channelsAvailable || 0)} canales con respuesta`;
+      const channels = `${Number(row.channelsVelocityCorrected || 0)} VEL · ${Number(row.channelsDisplacementCorrected || 0)} DISP / ${Number(row.channelsAvailable || 0)} canales`;
       const wa = `${Number(row.woodAndersonHorizontalAmplitudes || 0)} amplitudes WA`;
       const failures = (row.responseFailures || []).slice(0, 2).map(item => item.reason || item.channel || "fallo de respuesta").join(" · ");
-      return `<div class="active-event-diagnostic-row"><strong>${escapeHtml(station)}</strong><span>${escapeHtml(status)} · ${escapeHtml(channels)} · ${escapeHtml(wa)}</span>${failures ? `<small>${escapeHtml(failures)}</small>` : `<small>${escapeHtml(row.message || "Sin errores registrados.")}</small>`}</div>`;
+      const metadataFailure = row.stationXMLRequest || "";
+      const detail = [metadataFailure, failures, row.message].filter(Boolean).slice(0, 2).join(" · ");
+      return `<div class="active-event-diagnostic-row"><strong>${escapeHtml(station)}</strong><span>${escapeHtml(status)} · ${escapeHtml(channels)} · ${escapeHtml(wa)}</span><small>${escapeHtml(detail || "Sin errores registrados.")}</small></div>`;
     }).join("") : "<span>El motor aún no ha generado un diagnóstico de respuesta instrumental.</span>";
   }
   $("activeEventCenter").disabled = false;

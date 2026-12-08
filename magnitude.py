@@ -16,7 +16,7 @@ import numpy as np
 
 WOOD_ANDERSON = {
     "poles": [-6.283 + 4.7124j, -6.283 - 4.7124j],
-    "zeros": [0j, 0j],
+    "zeros": [0j],
     "gain": 1.0,
     "sensitivity": 2080.0,
 }
@@ -81,8 +81,9 @@ def _safe_log10(value: float) -> float:
 def wood_anderson_measurement(trace, phase_windows: list[tuple[float, float]]) -> dict[str, Any]:
     """Return a Wood-Anderson amplitude plus explicit diagnostics.
 
-    Input must be response-corrected ground displacement in metres. Amplitude
-    is zero-to-peak derived from half peak-to-peak in each P/S window.
+    Input must be response-corrected ground velocity in m/s. The canonical
+    one-zero Wood-Anderson transfer function converts velocity to simulated
+    instrument displacement; output amplitudes are reported in millimetres.
     """
     try:
         from obspy import UTCDateTime
