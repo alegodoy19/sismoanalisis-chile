@@ -1,0 +1,38 @@
+SismoAnálisis Chile — Cambios de la versión 1.4
+
+1. Corrección de asociación nacional
+- Se elimina la compatibilidad P par-a-par como criterio de evento del monitor.
+- Se busca un origen espacial y temporal común mediante una malla geográfica.
+- Se exige RMS de tiempos de origen <= 3.5 s.
+- La asociación debe explicar al menos el 30 % de las estaciones con candidatos P válidos,
+  además del mínimo absoluto configurado (6 por defecto, ajustable de 5 a 20).
+- Los disparos de estaciones diferentes no se convierten en un evento solo por estar
+  dentro de una ventana temporal amplia.
+
+2. Localización
+- Una asociación P coherente inicia inmediatamente un intento de localización.
+- Si TauP no entrega una solución aceptable, puede mostrarse una solución horizontal
+  preliminar P-only solo cuando la malla supera sus propios controles.
+- La profundidad de esa solución queda fijada a 10 km, explícitamente no medida.
+- Para estimar profundidad libre con 3 o más estaciones se requieren fases S observadas
+  en al menos 3 estaciones independientes, además de tres P y seis llegadas en total.
+
+3. Diagnóstico e interfaz
+- El monitor muestra candidatos P sin llamarlos eventos.
+- La superposición informa estaciones coherentes frente a estaciones candidatas,
+  el soporte requerido y el RMS de origen.
+- Se explica por qué el motor espera, rechaza una asociación o inicia localización.
+- Se corrigen el mínimo de estaciones por defecto y la nota de configuración.
+
+4. Correcciones adicionales
+- Se utiliza el umbral STA/LTA mínimo configurado al asociar las fases.
+- La migración de preferencias antiguas ya no reduce un umbral personalizado válido.
+- Se conserva la distinción entre SeedLink conectado y paquetes realmente recibidos,
+  y entre datos FDSN archivados y flujo continuo.
+
+5. Validación
+- Las pruebas cubren un origen sintético conocido, disparos aleatorios a escala nacional,
+  ruido mezclado con llegadas reales, soporte proporcional, fases S y profundidad,
+  publicación de candidatos, localización preliminar y magnitud.
+- Las pruebas automatizadas no sustituyen la validación de una descarga real desde el CSN
+  ni una comprobación de despliegue en Render.

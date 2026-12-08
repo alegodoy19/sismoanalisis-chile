@@ -21,6 +21,7 @@ from app import (
     detect_recent_candidate,
     merge_waveform_buffer,
     normalize_monitor_settings,
+    monitor_config,
 )
 
 
@@ -35,6 +36,14 @@ class MonitorConfigurationTests(unittest.TestCase):
         self.assertEqual(cfg["associationWindowSeconds"], 900)
         self.assertEqual(cfg["maximumRmsSeconds"], 2.5)
         self.assertEqual(DEFAULT_MONITOR_SETTINGS["maxFdsnStations"], 48)
+
+    def test_public_monitor_config_advertises_physical_association_thresholds(self):
+        cfg = monitor_config()
+        self.assertEqual(cfg["defaultMinimumDetectionStations"], 6)
+        self.assertEqual(cfg["minimumAllowedDetectionStations"], 5)
+        self.assertEqual(cfg["maximumAllowedDetectionStations"], 20)
+        self.assertEqual(cfg["minimumAssociationSupportRatio"], 0.30)
+        self.assertEqual(cfg["pOriginWindowSeconds"], 12.0)
 
     def test_custom_thresholds_and_exclusions_are_normalized(self):
         cfg = normalize_monitor_settings({

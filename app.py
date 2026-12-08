@@ -927,12 +927,12 @@ def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2*r*math.asin(min(1.0, math.sqrt(max(0.0, h))))
 
 
-def locate_solution(picks: list[PickInput], model_name: str):
+def locate_solution(picks: list[PickInput], model_name: str, initial_guess: dict[str, Any] | None = None):
     """Robust preliminary locator.
 
     * 2 stations: P at both and at least one observed S; depth fixed to 10 km.
     * 3+ stations with P only: depth fixed to 10 km; solve lat/lon/origin.
-    * 3+ stations with >=4 picks and at least one S: solve lat/lon/depth/origin.
+    * 3+ stations with at least three independent S picks: attempt free-depth solution.
 
     Fixed-depth solutions are explicitly preliminary. A depth value is still
     returned so the map and magnitude pipeline can proceed, but it is not an
@@ -970,6 +970,7 @@ def locate_solution(picks: list[PickInput], model_name: str):
     station_count = len(unique_keys)
     p_stations = { (o["network"], o["station"]) for o in observations if o["phase"] == "P" }
     s_rows = [o for o in observations if o["phase"] == "S"]
+    s_stations = {(o["network"], o["station"]) for o in s_rows}
     p_rows = [o for o in observations if o["phase"] == "P"]
     if station_count < 2:
         raise HTTPException(400, "Se necesitan al menos dos estaciones independientes.")
@@ -993,18 +994,21 @@ def locate_solution(picks: list[PickInput], model_name: str):
             fixed_depth = True
             depth_reason = "Dos estaciones con menos de cuatro llegadas P/S observadas; profundidad fijada a 10 km por geometría insuficiente."
             minimum_observations = 3
-    elif not s_rows:
+    elif len(s_stations) < 3:
         if len(p_stations) < 3:
-            raise HTTPException(400, "Sin fases S observadas se necesitan P en al menos tres estaciones para estimar epicentro y origen con profundidad fijada.")
+            raise HTTPException(400, "Sin cobertura suficiente de fases S se necesitan P en al menos tres estaciones para estimar epicentro y origen con profundidad fijada.")
         fixed_depth = True
-        depth_reason = "Tres o más estaciones con P y sin S observada; profundidad fijada a 10 km para una localización horizontal preliminar."
+        depth_reason = (
+            "Profundidad fijada a 10 km: se requieren fases S observadas en al menos tres estaciones independientes "
+            "para intentar una estimación de profundidad."
+        )
         minimum_observations = 3
     else:
-        if len(p_stations) < 3 or len(observations) < 4:
-            raise HTTPException(400, "Para resolver profundidad libre se requieren al menos tres estaciones, cuatro llegadas y al menos una S observada.")
+        if len(p_stations) < 3 or len(observations) < 6:
+            raise HTTPException(400, "Para resolver profundidad libre se requieren al menos tres estaciones, seis llegadas y fases S observadas en tres estaciones.")
         fixed_depth = False
         depth_reason = None
-        minimum_observations = 4
+        minimum_observations = 6
     if len(observations) < minimum_observations:
         raise HTTPException(400, f"Se necesitan al menos {minimum_observations} llegadas para esta geometría.")
 
@@ -1059,28 +1063,57 @@ def locate_solution(picks: list[PickInput], model_name: str):
     obs_min = min(row["time"] for row in observations)
 
     def coarse_seed():
-        # Coarse homogeneous-velocity grid gives the nonlinear TauP inversion a
-        # physically sensible offshore starting point instead of the station centroid.
-        lat_grid = np.linspace(lat_bounds[0], lat_bounds[1], 17)
-        lon_grid = np.linspace(lon_bounds[0], lon_bounds[1], 21)
+        # The automatic network association has already searched a source grid
+        # using P arrival times. Reuse that independent seed for the fixed-depth
+        # TauP refinement rather than starting a second, less-informed search.
+        if fixed_depth and isinstance(initial_guess, dict):
+            try:
+                guess_lat = float(initial_guess["latitudeSeed"])
+                guess_lon = float(initial_guess["longitudeSeed"])
+                guess_origin = parse_utc(str(initial_guess["originTimeSeed"])).timestamp()
+                if (lat_bounds[0] <= guess_lat <= lat_bounds[1]
+                        and lon_bounds[0] <= guess_lon <= lon_bounds[1]
+                        and math.isfinite(guess_origin)):
+                    return (0.0, guess_lat, guess_lon, fixed_depth_km, guess_origin)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+        # Search the national/regional source area at useful spatial resolution.
+        # The former 17 x 21 grid was spaced several degrees apart and often
+        # left the local optimizer starting on the wrong side of the network.
         depth_grid = [fixed_depth_km] if fixed_depth else [5.0, 15.0, 30.0, 50.0, 80.0, 120.0]
+        if fixed_depth:
+            lat_grid = np.arange(lat_bounds[0], lat_bounds[1] + 0.001, 1.5)
+            lon_grid = np.arange(lon_bounds[0], lon_bounds[1] + 0.001, 1.0)
+        else:
+            # Retain the previously validated free-depth seed grid. P-only
+            # solutions benefit from the denser horizontal refinement above;
+            # the four-parameter P/S inversion needs its own tested depth grid.
+            lat_grid = np.linspace(lat_bounds[0], lat_bounds[1], 17)
+            lon_grid = np.linspace(lon_bounds[0], lon_bounds[1], 21)
         best = None
-        for depth in depth_grid:
-            for lat in lat_grid:
-                for lon in lon_grid:
-                    times = []
-                    for row in observations:
-                        dist = _haversine_km(float(lat), float(lon), row["lat"], row["lon"])
-                        vel = 6.0 if row["phase"] == "P" else 3.5
-                        times.append(math.sqrt(dist*dist + float(depth)**2) / vel)
-                    origins = [row["time"] - tt for row, tt in zip(observations, times)]
-                    origin0 = float(np.median(origins))
-                    residual = np.asarray([row["time"] - (origin0 + tt) for row, tt in zip(observations, times)])
-                    score = float(np.sqrt(np.mean(residual**2)))
-                    if best is None or score < best[0]:
-                        best = (score, float(lat), float(lon), float(depth), origin0)
+        def inspect_grid(lats, lons, depths, best_row):
+            for depth in depths:
+                for lat in lats:
+                    for lon in lons:
+                        times = []
+                        for row in observations:
+                            dist = _haversine_km(float(lat), float(lon), row["lat"], row["lon"])
+                            vel = 6.0 if row["phase"] == "P" else 3.5
+                            times.append(math.sqrt(dist*dist + float(depth)**2) / vel)
+                        origins = [row["time"] - tt for row, tt in zip(observations, times)]
+                        origin0 = float(np.median(origins))
+                        residual = np.asarray([row["time"] - (origin0 + tt) for row, tt in zip(observations, times)])
+                        score = float(np.sqrt(np.mean(residual**2)))
+                        if best_row is None or score < best_row[0]:
+                            best_row = (score, float(lat), float(lon), float(depth), origin0)
+            return best_row
+        best = inspect_grid(lat_grid, lon_grid, depth_grid, best)
         if best is None:
             raise HTTPException(422, "No se pudo generar una aproximación inicial de la fuente.")
+        if fixed_depth:
+            refine_lats = np.arange(max(lat_bounds[0], best[1] - 2.0), min(lat_bounds[1], best[1] + 2.0) + 0.001, 0.25)
+            refine_lons = np.arange(max(lon_bounds[0], best[2] - 2.0), min(lon_bounds[1], best[2] + 2.0) + 0.001, 0.25)
+            best = inspect_grid(refine_lats, refine_lons, depth_grid, best)
         return best
 
     _, seed_lat, seed_lon, seed_depth, seed_origin = coarse_seed()
@@ -1895,11 +1928,241 @@ def _p_arrivals_pair_compatible(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return dt <= (separation / 3.0) + 10.0
 
 
+def _associate_p_arrivals_grid(
+    picks: list[dict[str, Any]],
+    min_stations: int = 6,
+    minimum_ratio: float = 2.2,
+    origin_window_seconds: float = 8.0,
+) -> dict[str, Any] | None:
+    """Find a physically coherent P-wave cluster using source-grid origin times.
+
+    Pairwise station distance alone is not enough for a national network: a wide
+    time window can make unrelated triggers from northern and southern Chile
+    appear mutually compatible. This routine tests candidate source locations
+    and average crustal P velocities, then keeps only picks whose inferred origin
+    times form one compact cluster. It is an association/seed estimator, not a
+    final hypocentral inversion.
+    """
+    try:
+        min_stations = max(3, int(min_stations))
+        minimum_ratio = float(minimum_ratio)
+        origin_window_seconds = float(origin_window_seconds)
+        valid = []
+        newest = max((parse_utc(row["time"]).timestamp() for row in picks if row.get("phase") == "P"), default=None)
+        if newest is None:
+            return None
+        # Keep a small history per station so repeated triggers do not multiply
+        # the station count, while still allowing a later event to supersede one.
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in picks:
+            if row.get("phase") != "P":
+                continue
+            ratio = float(row.get("candidateRatio", row.get("score", 0)) or 0)
+            if not math.isfinite(ratio) or ratio < minimum_ratio:
+                continue
+            lat, lon = float(row.get("latitude", math.nan)), float(row.get("longitude", math.nan))
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                continue
+            epoch = parse_utc(row["time"]).timestamp()
+            if newest - epoch > 1500:
+                continue
+            key = (str(row.get("network", "")), str(row.get("station", "")))
+            if not all(key):
+                continue
+            grouped.setdefault(key, []).append({**row, "_epoch": epoch, "_ratio": ratio})
+        for rows in grouped.values():
+            # Exactly one current P pick per station prevents duplicate triggers
+            # from inflating the network support count.
+            valid.append(max(rows, key=lambda r: (r["_epoch"], r["_ratio"])))
+        eligible_station_count = len(grouped)
+        if eligible_station_count < min_stations:
+            return None
+        # A wide network can produce many unrelated STA/LTA triggers. Requiring
+        # only six matches out of dozens leaves a non-trivial chance coincidence.
+        # The common-origin hypothesis must explain at least 30% of eligible
+        # station candidates, while still respecting the configured absolute floor.
+        required_support = max(min_stations, int(math.ceil(eligible_station_count * 0.30)))
+
+        station_rows: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in valid:
+            key = (row["network"], row["station"])
+            station_rows[key] = row
+        # A source must be constrained by an actual spatially distributed
+        # network, not several stations at effectively the same site.
+        station_coords = [(r["latitude"], r["longitude"]) for r in station_rows.values()]
+        max_separation = 0.0
+        for i, (lat1, lon1) in enumerate(station_coords):
+            for lat2, lon2 in station_coords[i + 1:]:
+                max_separation = max(max_separation, _haversine_km(lat1, lon1, lat2, lon2))
+        if max_separation < 40.0:
+            return None
+
+        station_lats = np.asarray([r["latitude"] for r in valid], dtype=float)
+        station_lons = np.asarray([r["longitude"] for r in valid], dtype=float)
+        observed = np.asarray([r["_epoch"] for r in valid], dtype=float)
+        network_min_lat, network_max_lat = float(np.min(station_lats)), float(np.max(station_lats))
+        network_min_lon, network_max_lon = float(np.min(station_lons)), float(np.max(station_lons))
+        lat_bounds = (max(-70.0, network_min_lat - 5.0), min(-5.0, network_max_lat + 5.0))
+        lon_bounds = (max(-105.0, network_min_lon - 10.0), min(-60.0, network_max_lon + 4.0))
+        if lat_bounds[0] >= lat_bounds[1] or lon_bounds[0] >= lon_bounds[1]:
+            return None
+
+        def evaluate(latitudes: np.ndarray, longitudes: np.ndarray, velocities: list[float], best: dict[str, Any] | None):
+            for source_lat in latitudes:
+                phi1 = math.radians(float(source_lat))
+                phi2 = np.radians(station_lats)
+                dphi = phi2 - phi1
+                for source_lon in longitudes:
+                    dlambda = np.radians(station_lons - float(source_lon))
+                    h = np.sin(dphi / 2.0) ** 2 + math.cos(phi1) * np.cos(phi2) * np.sin(dlambda / 2.0) ** 2
+                    distances = 2.0 * 6371.0088 * np.arcsin(np.sqrt(np.clip(h, 0.0, 1.0)))
+                    slant = np.sqrt(distances * distances + 10.0 * 10.0)
+                    for velocity in velocities:
+                        origin_estimates = observed - slant / float(velocity)
+                        order = np.argsort(origin_estimates)
+                        ordered = origin_estimates[order]
+                        left = 0
+                        for right in range(len(ordered)):
+                            while ordered[right] - ordered[left] > origin_window_seconds:
+                                left += 1
+                            count = right - left + 1
+                            if count < required_support:
+                                continue
+                            chosen_indices = order[left:right + 1]
+                            chosen_origins = origin_estimates[chosen_indices]
+                            origin = float(np.median(chosen_origins))
+                            residuals = chosen_origins - origin
+                            rms = float(np.sqrt(np.mean(residuals * residuals)))
+                            mad = float(np.median(np.abs(residuals)))
+                            # Prioritise unique station support, then a compact
+                            # origin-time cluster. The station list is deduped
+                            # before final publication below.
+                            score = count * 100.0 - rms * 2.0 - mad
+                            if best is None or score > best["score"]:
+                                best = {
+                                    "score": score, "latitude": float(source_lat),
+                                    "longitude": float(source_lon), "velocity": float(velocity),
+                                    "origin": origin, "rms": rms, "mad": mad,
+                                    "indices": chosen_indices.copy(),
+                                }
+            return best
+
+        coarse_lats = np.arange(lat_bounds[0], lat_bounds[1] + 0.001, 1.0)
+        coarse_lons = np.arange(lon_bounds[0], lon_bounds[1] + 0.001, 1.0)
+        best = evaluate(coarse_lats, coarse_lons, [5.5, 6.0, 6.5, 7.0, 7.5], None)
+        if best is None:
+            return None
+        refine_lats = np.arange(max(lat_bounds[0], best["latitude"] - 1.0), min(lat_bounds[1], best["latitude"] + 1.0) + 0.001, 0.25)
+        refine_lons = np.arange(max(lon_bounds[0], best["longitude"] - 1.0), min(lon_bounds[1], best["longitude"] + 1.0) + 0.001, 0.25)
+        refine_velocities = sorted({round(max(5.0, min(8.0, best["velocity"] + offset)), 2) for offset in (-0.5, -0.25, 0.0, 0.25, 0.5)})
+        best = evaluate(refine_lats, refine_lons, refine_velocities, best)
+        if best is None or best["rms"] > 3.5 or best["mad"] > 2.5:
+            return None
+
+        # Keep no more than one arrival per station, choosing the candidate
+        # closest to the common origin estimate (ratio breaks exact ties).
+        chosen = []
+        for index in best["indices"]:
+            row = valid[int(index)]
+            predicted_travel = math.sqrt(_haversine_km(best["latitude"], best["longitude"], row["latitude"], row["longitude"]) ** 2 + 100.0) / best["velocity"]
+            residual = row["_epoch"] - (best["origin"] + predicted_travel)
+            chosen.append((abs(residual), -row["_ratio"], row, residual))
+        chosen.sort(key=lambda item: (item[0], item[1]))
+        unique: dict[tuple[str, str], tuple[float, float, dict[str, Any], float]] = {}
+        for item in chosen:
+            key = (item[2]["network"], item[2]["station"])
+            unique.setdefault(key, item)
+        selected = [item[2] for item in unique.values()]
+        residual_values = [float(item[3]) for item in unique.values()]
+        if len(selected) < required_support:
+            return None
+        final_rms = float(np.sqrt(np.mean(np.square(residual_values))))
+        if final_rms > 3.5:
+            return None
+        clean = []
+        for row in selected:
+            clean.append({key: value for key, value in row.items() if not key.startswith("_")})
+        origin_epoch = float(np.median([parse_utc(row["time"]).timestamp() -
+            math.sqrt(_haversine_km(best["latitude"], best["longitude"], row["latitude"], row["longitude"]) ** 2 + 100.0) / best["velocity"]
+            for row in clean]))
+        return {
+            "picks": clean,
+            "latitudeSeed": round(best["latitude"], 3),
+            "longitudeSeed": round(best["longitude"], 3),
+            "originTimeSeed": datetime.fromtimestamp(origin_epoch, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "velocityKmS": round(best["velocity"], 2),
+            "originSpreadRmsSeconds": round(final_rms, 3),
+            "originSpreadMadSeconds": round(float(np.median(np.abs(np.asarray(residual_values) - np.median(residual_values)))), 3),
+            "stations": len(clean),
+            "eligibleStations": eligible_station_count,
+            "requiredStations": required_support,
+            "supportRatio": round(len(clean) / max(1, eligible_station_count), 3),
+            "method": "malla de tiempos de origen P · profundidad de búsqueda 10 km · velocidad cortical promedio",
+        }
+    except Exception:
+        return None
+
+
+def _solution_from_p_grid_association(association: dict[str, Any]) -> dict[str, Any] | None:
+    """Build an explicitly low-confidence P-only horizontal solution from a tight grid cluster."""
+    try:
+        picks = association["picks"]
+        required = int(association.get("requiredStations", 5) or 5)
+        if (len(picks) < max(5, required)
+                or int(association.get("stations", len(picks))) < required
+                or float(association.get("originSpreadRmsSeconds", 999)) > 3.5):
+            return None
+        latitude = float(association["latitudeSeed"])
+        longitude = float(association["longitudeSeed"])
+        origin_time = str(association["originTimeSeed"])
+        station_geometry = []
+        azimuths = []
+        for pick in picks:
+            slat, slon = float(pick["latitude"]), float(pick["longitude"])
+            distance = _haversine_km(latitude, longitude, slat, slon)
+            dlon = math.radians(slon - longitude)
+            y = math.sin(dlon) * math.cos(math.radians(slat))
+            x = (math.cos(math.radians(latitude)) * math.sin(math.radians(slat))
+                 - math.sin(math.radians(latitude)) * math.cos(math.radians(slat)) * math.cos(dlon))
+            azimuth = (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+            azimuths.append(azimuth)
+            station_geometry.append({
+                "network": pick["network"], "station": pick["station"],
+                "distanceKm": round(distance, 1), "azimuthDeg": round(azimuth, 1),
+                "elevationM": round(float(pick.get("elevation", 0) or 0), 1),
+            })
+        azimuths.sort()
+        circular = azimuths + ([azimuths[0] + 360.0] if azimuths else [])
+        gap = max((circular[i + 1] - circular[i] for i in range(len(circular) - 1)), default=360.0)
+        rms = float(association["originSpreadRmsSeconds"])
+        return {
+            "latitude": round(latitude, 3), "longitude": round(longitude, 3),
+            "depthKm": 10.0, "depthConstrained": True, "depthConstraintKm": 10.0,
+            "depthConstraintReason": "Profundidad fijada a 10 km: solo se dispone de fases P observadas; no es una profundidad calculada.",
+            "originTime": origin_time, "rmsSeconds": round(rms, 3),
+            "azimuthalGapDeg": round(gap, 1),
+            "quality": "Solución horizontal preliminar P-only · velocidad cortical promedio · baja confianza",
+            "lowConfidence": True, "model": "malla P-only", "travelTimeEngine": association.get("method"),
+            "usedPicks": len(picks), "usedStations": len(picks), "picksP": len(picks), "picksS": 0,
+            "stationGeometry": station_geometry, "conditionNumber": None,
+            "depthAtSearchBoundary": False, "uncertainty": {
+                "horizontalKm": None, "depthKm": None,
+                "note": "No hay covarianza estadística. La coordenada es una semilla de malla y requiere refinamiento con modelo regional y fases adicionales.",
+            },
+            "residuals": [], "converged": True,
+            "message": "Hipótesis de origen P coherente en malla; no equivale a una solución hipocentral oficial.",
+            "warning": "Epicentro horizontal aproximado con velocidad cortical promedio; profundidad fijada a 10 km. Requiere revisión y fases adicionales.",
+        }
+    except Exception:
+        return None
+
+
 class _AutoNetworkAssociator:
     """Conservative multi-station association with asynchronous location and magnitude workers."""
-    def __init__(self, emit, min_stations: int = 2, max_stations: int = MAX_EVENT_STATIONS, magnitude_callback=None,
+    def __init__(self, emit, min_stations: int = 6, max_stations: int = MAX_EVENT_STATIONS, magnitude_callback=None,
                  association_window_seconds: int = 600, maximum_rms_seconds: float = 2.5,
-                 maximum_gap_degrees: float = 270.0, magnitude_switch_threshold: float = 4.5):
+                 maximum_gap_degrees: float = 270.0, magnitude_switch_threshold: float = 4.5,
+                 minimum_candidate_ratio: float = 2.2):
         from collections import deque
         self.emit = emit
         self.magnitude_callback = magnitude_callback
@@ -1909,13 +2172,30 @@ class _AutoNetworkAssociator:
         self.maximum_rms_seconds = max(0.8, min(4.0, float(maximum_rms_seconds)))
         self.maximum_gap_degrees = max(120.0, min(300.0, float(maximum_gap_degrees)))
         self.magnitude_switch_threshold = max(3.5, min(6.5, float(magnitude_switch_threshold)))
+        self.minimum_candidate_ratio = max(1.8, min(10.0, float(minimum_candidate_ratio)))
         self.picks = deque(maxlen=500)
+        self._solve_timer: threading.Timer | None = None
+        self._solve_timer_lock = threading.Lock()
         self.attempted: set[str] = set()
         self.events: list[dict[str, Any]] = []
         self.candidates: list[dict[str, Any]] = []
         self.last_attempt = 0.0
         self._lock = threading.Lock()
         self._solve_lock = threading.Lock()
+
+    def _eligible_p_station_keys(self, rows: list[dict[str, Any]]) -> set[tuple[str, str]]:
+        eligible: set[tuple[str, str]] = set()
+        for row in rows:
+            if row.get("phase") != "P":
+                continue
+            try:
+                ratio = float(row.get("candidateRatio", row.get("score", 0)) or 0)
+            except (TypeError, ValueError):
+                continue
+            key = (str(row.get("network", "")), str(row.get("station", "")))
+            if ratio >= self.minimum_candidate_ratio and all(key):
+                eligible.add(key)
+        return eligible
 
     def _best_p_cluster(self, recent: list[dict[str, Any]]) -> list[dict[str, Any]]:
         p_rows = sorted(
@@ -1953,7 +2233,8 @@ class _AutoNetworkAssociator:
                 best, best_score = chosen, score
         return best
 
-    def _publish_network_candidate(self, cluster: list[dict[str, Any]], recent: list[dict[str, Any]] | None = None):
+    def _publish_network_candidate(self, cluster: list[dict[str, Any]], recent: list[dict[str, Any]] | None = None,
+                                   association: dict[str, Any] | None = None):
         if not cluster:
             return
         # Attach observed S picks belonging to the already-associated P picks.
@@ -1991,16 +2272,43 @@ class _AutoNetworkAssociator:
             "firstArrival": datetime.fromtimestamp(first_arrival, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "stationCount": len(station_rows),
             "pickCount": len(observed_cluster),
-            "minimumStations": self.min_stations,
+            "minimumStations": int((association or {}).get("requiredStations", self.min_stations)),
+            "configuredMinimumStations": self.min_stations,
             "maximumStations": self.max_stations,
+            "associationSupport": {
+                "stations": int((association or {}).get("stations", len(station_rows))),
+                "eligibleStations": int((association or {}).get("eligibleStations", len(station_rows))),
+                "requiredStations": int((association or {}).get("requiredStations", self.min_stations)),
+                "supportRatio": float((association or {}).get("supportRatio", 1.0)),
+                "rmsSeconds": (float(association["originSpreadRmsSeconds"]) if association else None),
+            },
             "pCount": len({(p["network"], p["station"]) for p in p_rows}),
             "sCount": len([p for p in observed_cluster if p.get("phase") == "S"]),
             "stationLocations": list(station_rows.values()),
             "picks": observed_cluster[:80],
             "solution": None,
+            "associationMethod": (association or {}).get("method", "malla de tiempos de origen P") if self.min_stations >= 5 else "compatibilidad temporal/espacial de baja estación",
+            "locationAttempt": {
+                "status": "validando_origen",
+                "stations": len(station_rows),
+                "pCount": len({(p["network"], p["station"]) for p in p_rows}),
+                "sCount": len([p for p in observed_cluster if p.get("phase") == "S"]),
+                "sStations": len({(p["network"], p["station"]) for p in observed_cluster if p.get("phase") == "S"}),
+                "message": (
+                    f"Hipótesis de origen común encontrada: {len(station_rows)} estaciones de "
+                    f"{int((association or {}).get('eligibleStations', len(station_rows)))} candidatas; "
+                    f"RMS {float((association or {}).get('originSpreadRmsSeconds', 0.0)):.2f} s. "
+                    + (
+                        f"Hay fases S observadas en {len({(p['network'], p['station']) for p in observed_cluster if p.get('phase') == 'S'})} estaciones; "
+                        "intentando estimar la profundidad."
+                        if len({(p['network'], p['station']) for p in observed_cluster if p.get('phase') == 'S'}) >= 3
+                        else "Calculando epicentro preliminar; profundidad fijada a 10 km porque faltan fases S en tres estaciones independientes."
+                    )
+                ) if association else "La red detectó actividad compatible. Iniciando evaluación de localización."
+            },
             "magnitude": {"status": "awaiting_location", "ML": None, "Mw": None, "Mww": None,
-                          "preferred": None, "message": "La red detectó actividad compatible. Esperando fases adicionales para intentar localizar y calcular magnitud."},
-            "reviewStatus": "Posible actividad sísmica · asociación P en curso; todavía no es un terremoto confirmado.",
+                          "preferred": None, "message": "Esperando una solución de localización para iniciar los cálculos de magnitud."},
+            "reviewStatus": "Posible actividad sísmica · hipótesis P coherente en evaluación; todavía no es un terremoto confirmado.",
         }
         with self._lock:
             match_index = None
@@ -2043,30 +2351,103 @@ class _AutoNetworkAssociator:
                 [row for row in self.picks if parse_utc(row["time"]).timestamp() >= newest - self.association_window_seconds - 60], maxlen=500
             )
             recent = list(self.picks)
-            p_rows = [p for p in recent if p.get("phase") == "P"]
-            best_cluster = self._best_p_cluster(recent)
-            detected_stations = {(p["network"], p["station"]) for p in best_cluster}
+            raw_p_stations = {(p["network"], p["station"]) for p in recent if p.get("phase") == "P"}
+            eligible_p_stations = self._eligible_p_station_keys(recent)
+            required_support = max(self.min_stations, int(math.ceil(len(eligible_p_stations) * 0.30)))
+        if self.min_stations >= 5:
+            # Do not count raw STA/LTA triggers as an event. The grid association
+            # inside _try_solve must find a compact common-origin hypothesis first.
+            self.emit({
+                "type": "association", "status": "collecting", "stations": 0,
+                "rawStations": len(eligible_p_stations), "candidateStations": len(raw_p_stations),
+                "minimum": required_support, "maximum": self.max_stations, "picks": len(recent),
+                "message": (
+                    f"{len(raw_p_stations)} estaciones han producido candidatos P; "
+                    f"{len(eligible_p_stations)} superan la relación STA/LTA mínima. No se declara un evento "
+                    "hasta encontrar un origen común que explique al menos el 30 % de las estaciones "
+                    f"válidas: se necesitan {required_support} coincidencias coherentes."
+                ),
+            })
+            self._schedule_solve()
+            return
+
+        # Legacy low-station mode remains available only to internal/manual tests;
+        # the public monitor UI now enforces a minimum of five stations.
+        best_cluster = self._best_p_cluster(recent)
+        detected_stations = {(p["network"], p["station"]) for p in best_cluster}
         self.emit({
             "type": "association", "status": "collecting",
             "stations": len(detected_stations), "minimum": self.min_stations,
             "maximum": self.max_stations, "picks": len(best_cluster),
             "message": f"{len(detected_stations)} de {self.min_stations} estaciones con llegadas P temporal y espacialmente compatibles.",
         })
-        # Publish an actionable network alert as soon as P detections associate;
-        # location and magnitude remain separate, later quality-controlled steps.
         if len(detected_stations) >= self.min_stations:
             self._publish_network_candidate(best_cluster, recent)
         self._try_solve()
 
-    def _try_solve(self):
+    def _schedule_solve(self):
+        """Run one association after a short quiet period instead of once per trace."""
+        with self._solve_timer_lock:
+            if self._solve_timer is not None:
+                self._solve_timer.cancel()
+            self._solve_timer = threading.Timer(0.8, self._try_solve, kwargs={"force": True})
+            self._solve_timer.daemon = True
+            self._solve_timer.start()
+
+    def _try_solve(self, force: bool = False):
         now = time.time()
-        if now - self.last_attempt < 8 or self._solve_lock.locked():
+        if (not force and now - self.last_attempt < 8) or self._solve_lock.locked():
             return
         with self._lock:
-            if now - self.last_attempt < 8 or self._solve_lock.locked():
+            if (not force and now - self.last_attempt < 8) or self._solve_lock.locked():
                 return
             recent = list(self.picks)
-        p_cluster = self._best_p_cluster(recent)
+            if self.min_stations >= 5:
+                self.last_attempt = now
+
+        p_association = None
+        if self.min_stations >= 5:
+            p_association = _associate_p_arrivals_grid(
+                recent, min_stations=self.min_stations, minimum_ratio=self.minimum_candidate_ratio,
+                origin_window_seconds=12.0,
+            )
+            if not p_association:
+                raw_keys = {(p.get("network"), p.get("station")) for p in recent if p.get("phase") == "P"}
+                eligible_keys = self._eligible_p_station_keys(recent)
+                required_support = max(self.min_stations, int(math.ceil(len(eligible_keys) * 0.30)))
+                self.emit({
+                    "type": "association", "status": "collecting", "stations": 0,
+                    "minimum": required_support, "maximum": self.max_stations,
+                    "picks": len(recent), "rawStations": len(eligible_keys),
+                    "candidateStations": len(raw_keys),
+                    "message": (
+                        f"{len(raw_keys)} estaciones han generado candidatos P; {len(eligible_keys)} "
+                        "superan la relación STA/LTA mínima. Todavía no existe una secuencia de tiempos "
+                        f"de llegada compatible con un mismo origen. Se necesitan {required_support} "
+                        "estaciones coherentes (mínimo absoluto y al menos el 30 % de las candidatas válidas)."
+                    ),
+                })
+                return
+            p_cluster = p_association["picks"]
+            self.emit({
+                "type": "association", "status": "coherent",
+                "stations": p_association["stations"],
+                "minimum": p_association["requiredStations"],
+                "maximum": self.max_stations,
+                "rawStations": p_association["eligibleStations"],
+                "picks": len(p_cluster),
+                "message": (
+                    f"Origen común encontrado: {p_association['stations']} de "
+                    f"{p_association['eligibleStations']} estaciones candidatas "
+                    f"({p_association['supportRatio'] * 100:.0f} %); "
+                    f"RMS de tiempos de origen {p_association['originSpreadRmsSeconds']:.2f} s. "
+                    "Iniciando localización."
+                ),
+            })
+            self._publish_network_candidate(p_cluster, recent, p_association)
+        else:
+            p_cluster = self._best_p_cluster(recent)
+
         if len({(p["network"], p["station"]) for p in p_cluster}) < self.min_stations:
             return
 
@@ -2081,7 +2462,6 @@ class _AutoNetworkAssociator:
                 and 0.8 <= parse_utc(row["time"]).timestamp() - p_time <= 180.0
             ]
             if matching_s:
-                # Prefer the strongest compatible horizontal onset for this station.
                 selected.append(max(matching_s, key=lambda row: float(row.get("candidateRatio", row.get("score", 0)) or 0)))
 
         station_rows: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -2100,6 +2480,7 @@ class _AutoNetworkAssociator:
         selected = [pick for rows in station_rows.values() for pick in rows]
         p_count = sum(1 for pick in selected if pick.get("phase") == "P")
         s_count = sum(1 for pick in selected if pick.get("phase") == "S")
+        s_station_count = len({(pick["network"], pick["station"]) for pick in selected if pick.get("phase") == "S"})
         # Start a fixed-depth horizontal solution from P arrivals alone when
         # three or more stations participate. With only two stations, wait for
         # at least one observed S arrival because two P times are underdetermined.
@@ -2121,12 +2502,16 @@ class _AutoNetworkAssociator:
         diagnostic = {
             "status": "localizando",
             "stations": len(station_rows), "picks": len(selected),
-            "pCount": p_count, "sCount": s_count,
+            "minimum": int((p_association or {}).get("requiredStations", self.min_stations)),
+            "maximum": self.max_stations,
+            "rawStations": int((p_association or {}).get("eligibleStations", len(station_rows))),
+            "pCount": p_count, "sCount": s_count, "sStationCount": s_station_count,
             "message": (
-                f"Iniciando localización horizontal preliminar con {p_count} fases P y profundidad fijada a 10 km; "
-                "la profundidad real requiere fases S observadas."
-                if s_count == 0 else
-                f"Iniciando inversión con {p_count} fases P y {s_count} fases S observadas para estimar también la profundidad."
+                f"Iniciando localización horizontal preliminar con {p_count} fases P. La profundidad queda fijada a 10 km; "
+                "se requieren fases S observadas en al menos tres estaciones independientes para estimarla."
+                if s_station_count < 3 else
+                f"Iniciando inversión con {p_count} fases P y {s_count} fases S en {s_station_count} estaciones; "
+                "se intentará estimar también la profundidad."
             ),
         }
         selected_ids = {(p["network"], p["station"]) for p in selected}
@@ -2142,12 +2527,12 @@ class _AutoNetworkAssociator:
         self.emit({"type": "association", **diagnostic})
         thread = threading.Thread(
             target=self._solve_cluster,
-            args=(selected, len(station_rows)),
+            args=(selected, len(station_rows), p_association),
             name="sismo-auto-location", daemon=True,
         )
         thread.start()
 
-    def _solve_cluster(self, selected: list[dict[str, Any]], station_count: int):
+    def _solve_cluster(self, selected: list[dict[str, Any]], station_count: int, p_association: dict[str, Any] | None = None):
         try:
             solver_picks = [PickInput(
                 network=p["network"], station=p["station"], latitude=p["latitude"],
@@ -2155,29 +2540,35 @@ class _AutoNetworkAssociator:
                 phase=p["phase"], time=p["time"], source="auto", confirmed=True,
             ) for p in selected]
             try:
-                solution = locate_solution(solver_picks, "iasp91")
+                if p_association:
+                    solution = locate_solution(solver_picks, "iasp91", initial_guess=p_association)
+                else:
+                    solution = locate_solution(solver_picks, "iasp91")
             except Exception as exc:
                 detail = getattr(exc, "detail", None) or str(exc) or exc.__class__.__name__
-                diagnostic = {
-                    "status": "sin_solucion",
-                    "message": str(detail)[:180],
-                    "stations": station_count,
-                    "picks": len(selected),
-                }
-                self.emit({"type": "association", **diagnostic})
-                # A solver exception must not erase or strand the network alert.
-                # Attach the reason to the candidate so it remains actionable.
-                selected_ids = {(p["network"], p["station"]) for p in selected}
-                with self._lock:
-                    for candidate in self.events:
-                        if candidate.get("status") != "network_candidate":
-                            continue
-                        candidate_ids = {(x.get("network"), x.get("station")) for x in candidate.get("stationLocations", [])}
-                        if len(candidate_ids & selected_ids) >= min(self.min_stations, 2):
-                            candidate["locationAttempt"] = diagnostic
-                            self.emit({"type": "candidate", "candidate": candidate})
-                            break
-                return
+                solution = None
+                if p_association and p_association.get("stations", 0) >= self.min_stations and p_association.get("originSpreadRmsSeconds", 999) <= 3.5:
+                    solution = _solution_from_p_grid_association(p_association)
+                if solution is None:
+                    diagnostic = {
+                        "status": "sin_solucion",
+                        "message": str(detail)[:180],
+                        "stations": station_count,
+                        "picks": len(selected),
+                    }
+                    self.emit({"type": "association", **diagnostic})
+                    # A solver exception must not erase or strand the network alert.
+                    selected_ids = {(p["network"], p["station"]) for p in selected}
+                    with self._lock:
+                        for candidate in self.events:
+                            if candidate.get("status") != "network_candidate":
+                                continue
+                            candidate_ids = {(x.get("network"), x.get("station")) for x in candidate.get("stationLocations", [])}
+                            if len(candidate_ids & selected_ids) >= min(self.min_stations, 2):
+                                candidate["locationAttempt"] = diagnostic
+                                self.emit({"type": "candidate", "candidate": candidate})
+                                break
+                    return
             condition = solution.get("conditionNumber")
             fixed_depth_preliminary = bool(solution.get("depthConstrained"))
             lat_value = float(solution.get("latitude", math.nan))
@@ -2205,6 +2596,21 @@ class _AutoNetworkAssociator:
                 physically_plausible
                 and self.min_stations <= solution.get("usedStations", 0) <= self.max_stations
             )
+            if (not accepted and p_association
+                    and p_association.get("stations", 0) >= self.min_stations
+                    and p_association.get("originSpreadRmsSeconds", 999) <= 3.5):
+                grid_solution = _solution_from_p_grid_association(p_association)
+                if grid_solution and self.min_stations <= grid_solution.get("usedStations", 0) <= self.max_stations:
+                    solution = grid_solution
+                    condition = None
+                    fixed_depth_preliminary = True
+                    lat_value = float(solution["latitude"])
+                    lon_value = float(solution["longitude"])
+                    depth_value = float(solution["depthKm"])
+                    rms_value = float(solution["rmsSeconds"])
+                    physically_plausible = True
+                    robust_quality = False
+                    accepted = True
             if not accepted:
                 diagnostic = {
                     "status": "debil", "message": (
@@ -2644,7 +3050,7 @@ def _next_fdsn_adaptive_delay(current_delay: int, configured_delay: int,
 
 class _AutomaticMonitorWorker:
     """One session-scoped acquisition worker. Tries SeedLink, then FDSN polling fallback."""
-    def __init__(self, out_queue: queue.Queue, min_stations: int = 2, max_stations: int = MAX_EVENT_STATIONS,
+    def __init__(self, out_queue: queue.Queue, min_stations: int = 6, max_stations: int = MAX_EVENT_STATIONS,
                  settings: dict[str, Any] | None = None):
         self.out_queue = out_queue
         self.min_stations = max(2, min(20, int(min_stations)))
@@ -2686,6 +3092,7 @@ class _AutomaticMonitorWorker:
             maximum_rms_seconds=self.settings["maximumRmsSeconds"],
             maximum_gap_degrees=self.settings["maximumAzimuthalGapDegrees"],
             magnitude_switch_threshold=self.settings["magnitudeSwitchThreshold"],
+            minimum_candidate_ratio=self.settings["minimumCandidateRatio"],
         )
         self.mode = ""
         # Live acquisition and detector observability. These counters distinguish
@@ -4071,7 +4478,11 @@ def monitor_config():
         "region": settings["region"],
         "maxSeedLinkStations": settings["maxSeedLinkStations"],
         "maxFdsnStations": settings["maxFdsnStations"],
-        "defaultMinimumDetectionStations": 2,
+        "defaultMinimumDetectionStations": 6,
+        "minimumAllowedDetectionStations": 5,
+        "maximumAllowedDetectionStations": 20,
+        "minimumAssociationSupportRatio": 0.30,
+        "pOriginWindowSeconds": 12.0,
         "maximumLocationStations": MAX_EVENT_STATIONS,
         "locationStationMaximumPolicy": "all detected event stations up to the server capacity; no user-selected cap",
         "fdsnPollIntervalSeconds": settings["fdsnPollIntervalSeconds"],
@@ -4091,15 +4502,15 @@ async def websocket_monitor(websocket: WebSocket):
         await websocket.close(code=1013)
         return
     try:
-        min_stations = int(websocket.query_params.get("minStations", "2"))
+        min_stations = int(websocket.query_params.get("minStations", "6"))
         max_stations = int(websocket.query_params.get("maxStations", str(MAX_EVENT_STATIONS)))
     except ValueError:
         await websocket.send_json({"type": "error", "message": "Los límites de estaciones deben ser números enteros."})
         await websocket.close(code=1008)
         _monitor_lock.release()
         return
-    if not (2 <= min_stations <= 20 and min_stations <= max_stations <= MAX_EVENT_STATIONS):
-        await websocket.send_json({"type": "error", "message": f"Límites inválidos: mínimo 2–20 y máximo automático hasta {MAX_EVENT_STATIONS} estaciones."})
+    if not (5 <= min_stations <= 20 and min_stations <= max_stations <= MAX_EVENT_STATIONS):
+        await websocket.send_json({"type": "error", "message": f"Límites inválidos: mínimo 5–20 y máximo automático hasta {MAX_EVENT_STATIONS} estaciones."})
         await websocket.close(code=1008)
         _monitor_lock.release()
         return

@@ -36,7 +36,7 @@ class LocationIntegrationTests(unittest.TestCase):
                 phase="P", time=(origin + timedelta(seconds=p_seconds)).isoformat(),
                 source="auto", confirmed=True,
             ))
-            if include_s and index < 2:
+            if include_s and index < min(3, len(stations)):
                 s_seconds = path / 3.5
                 rows.append(PickInput(
                     network=network, station=station, latitude=lat, longitude=lon,
@@ -87,6 +87,25 @@ class LocationIntegrationTests(unittest.TestCase):
         result = locate_solution(picks, "iasp91")
         self.assertTrue(result["depthConstrained"])
         self.assertEqual(result["depthKm"], 10.0)
+
+    def test_one_observed_s_station_does_not_release_depth(self):
+        stations = [
+            ("C1", "STA1", -33.0, -71.0),
+            ("C1", "STA2", -35.0, -72.5),
+            ("C1", "STA3", -31.5, -72.8),
+        ]
+        picks, _ = self._make_picks((-33.4, -73.1), 35.0, stations, include_s=False)
+        from datetime import timedelta
+        first = picks[0]
+        s_time = (datetime.fromisoformat(first.time.replace("Z", "+00:00")) + timedelta(seconds=12)).isoformat()
+        picks.append(PickInput(
+            network="C1", station="STA1", latitude=-33.0, longitude=-71.0,
+            phase="S", time=s_time, source="manual", confirmed=True,
+        ))
+        result = locate_solution(picks, "iasp91")
+        self.assertTrue(result["depthConstrained"])
+        self.assertEqual(result["depthKm"], 10.0)
+        self.assertIn("al menos tres estaciones", result["depthConstraintReason"])
 
     def test_three_stations_with_p_and_s_resolve_free_depth(self):
         stations = [

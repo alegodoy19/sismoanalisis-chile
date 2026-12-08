@@ -77,7 +77,7 @@
             <div class="map-toolbar-right">
               <div class="station-threshold-control debug-only" aria-label="Umbral de estaciones para localización">
                 <label>LOCALIZACIÓN · ESTACIONES</label>
-                <div class="threshold-inputs"><span>Mín.</span><select id="minStationDetections" aria-label="Mínimo de estaciones detectando"><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="8">8</option></select><span class="auto-maximum" title="El máximo depende de las estaciones disponibles y del límite operativo del servidor">Máx. automático</span></div>
+                <div class="threshold-inputs"><span>Mín.</span><select id="minStationDetections" aria-label="Mínimo de estaciones con coherencia de origen"><option value="5">5</option><option value="6" selected>6</option><option value="8">8</option><option value="10">10</option><option value="12">12</option></select><span class="auto-maximum" title="El máximo depende de las estaciones disponibles y del límite operativo del servidor">Máx. automático</span></div>
               </div>
               <div class="map-actions"><button id="mapHomeButton" class="button outline small" type="button">Chile</button><button id="mapFullscreenButton" class="button outline small" type="button">Expandir ⛶</button></div>
             </div>
@@ -89,7 +89,7 @@
             <div class="map-association-overlay debug-only" id="mapAssociationOverlay">
               <div class="association-overlay-head"><span class="association-beacon"></span><strong id="mapAssociationTitle">Sin asociación activa</strong><span id="mapAssociationCount">0 / 2</span></div>
               <div class="association-progress"><span id="mapAssociationProgress"></span></div>
-              <small id="mapAssociationHint">Con tres o más estaciones P se intenta un epicentro preliminar con profundidad fijada; las fases S observadas permiten estimar profundidad.</small>
+              <small id="mapAssociationHint">Se esperan al menos 6 estaciones con tiempos P compatibles con un origen común; la hipótesis también debe explicar al menos el 30 % de los candidatos.</small>
             </div>
             <section class="map-floating-card active-event-card" id="activeEventPanel" aria-live="polite">
               <div class="floating-card-topline"><span class="floating-status-dot"></span><span id="activeEventStatus">SIN EVENTO ASOCIADO</span><span class="floating-card-time" id="activeEventTime">—</span></div>
@@ -380,9 +380,9 @@
             <label>Ventana de asociación nacional (s)<input id="cfgAssociationWindow" type="number" min="120" max="1500" step="30"></label>
             <label>RMS máximo aceptado (s)<input id="cfgMaxRms" type="number" min="0.8" max="4" step="0.1"></label>
             <label>GAP azimutal máximo (°)<input id="cfgMaxGap" type="number" min="120" max="300" step="5"></label>
-            <label>Umbral mínimo de estaciones<select id="cfgMinStations"><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>8</option><option>10</option></select></label>
+            <label>Umbral mínimo de estaciones<select id="cfgMinStations"><option>5</option><option selected>6</option><option>8</option><option>10</option><option>12</option><option>15</option><option>20</option></select></label>
           </div>
-          <small class="settings-note">Con tres o más estaciones P puede obtenerse un epicentro preliminar con profundidad fijada a 10 km. Para estimar profundidad libre se requieren fases S observadas compatibles y buena geometría; con dos estaciones la solución tiene confianza muy baja. El mínimo puede ser 2 o más; la aplicación incorpora automáticamente todas las estaciones disponibles dentro de su capacidad operativa.</small>
+          <small class="settings-note">La alerta de red solo se crea cuando al menos 5 estaciones (6 por defecto) convergen en un mismo origen espacio-temporal y la hipótesis explica al menos el 30 % de las estaciones candidatas. Con P se calcula un epicentro horizontal preliminar y la profundidad queda fijada a 10 km; se necesitan fases S observadas en al menos 3 estaciones independientes para intentar estimar profundidad. La solución se etiqueta por su calidad y no equivale a un evento oficial.</small>
         </section>
         <section class="settings-section">
           <h3>Visualización y avisos</h3>

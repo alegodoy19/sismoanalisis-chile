@@ -21,7 +21,7 @@ const DEFAULT_SETTINGS = {
   associationWindowSeconds: 900,
   maximumRmsSeconds: 2.5,
   maximumAzimuthalGapDegrees: 270,
-  minStations: 2,
+  minStations: 6,
   excludedStations: [],
   mapBaseLayer: "satellite",
   showInactiveStations: true,
@@ -88,11 +88,14 @@ function loadSettings() {
       merged.associationWindowSeconds = DEFAULT_SETTINGS.associationWindowSeconds;
     }
     merged.nationalAssociationWindowMigrated = true;
-    // One-time migration: the old default of four stations was a hard barrier
-    // that prevented useful preliminary solutions. Start those existing users
-    // at two stations; any later explicit choice of 3+ is preserved.
-    if (raw.minimumStationsFloorMigrated !== true && merged.minStations >= 4) merged.minStations = 2;
+    // One-time migration of the former permissive threshold. The automatic
+    // national monitor now requires a multi-station physical origin hypothesis.
+    // The automatic national monitor now uses physically coherent origin-time
+    // association. Values below five are migrated to six; valid custom values
+    // from five upwards are preserved.
+    if (merged.minStations < 5) merged.minStations = 6;
     merged.minimumStationsFloorMigrated = true;
+    merged.physicalPAssociationMigrated = true;
     // Legacy user-defined maxStations is intentionally ignored: the engine now
     // consumes all stations discovered for the session up to its resource cap.
     if (!["satellite", "topographic"].includes(merged.mapBaseLayer)) merged.mapBaseLayer = "satellite";
@@ -137,9 +140,9 @@ const state = {
     mapHasFit: false,
     focusStation: null,
     lastMapRender: 0,
-    minStations: 2,
+    minStations: 6,
     maxStations: 64,
-    association: { stations: 0, minimum: 2, maximum: 64, picks: 0 },
+    association: { stations: 0, minimum: 6, maximum: 64, picks: 0, rawStations: 0, message: "" },
     excludedStations: new Set(loadSettings().excludedStations),
     debugLog: [],
     lastReportedProcessingError: "",
@@ -1092,7 +1095,7 @@ function validateClientSettings(cfg) {
   if (cfg.staSeconds < 0.2 || cfg.staSeconds > 2 || cfg.ltaSeconds < 4 || cfg.ltaSeconds > 30 || cfg.ltaSeconds <= cfg.staSeconds) throw new Error("Las ventanas LTA y STA no son válidas.");
   if (cfg.triggerOn < 1.8 || cfg.triggerOn > 10 || cfg.triggerOff < 1 || cfg.triggerOff > 4 || cfg.triggerOff >= cfg.triggerOn) throw new Error("Los umbrales STA/LTA no son válidos.");
   if (cfg.minimumCandidateRatio < 1.8 || cfg.minimumCandidateRatio > 10) throw new Error("La relación STA/LTA mínima debe estar entre 1,8 y 10.");
-  if (cfg.minStations < 2 || cfg.minStations > 20) throw new Error("El mínimo de estaciones debe estar entre 2 y 20.");
+  if (cfg.minStations < 5 || cfg.minStations > 20) throw new Error("El mínimo de estaciones debe estar entre 5 y 20.");
   if (cfg.associationWindowSeconds < 120 || cfg.associationWindowSeconds > 1500 || cfg.maximumRmsSeconds < 0.8 || cfg.maximumRmsSeconds > 4 || cfg.maximumAzimuthalGapDegrees < 120 || cfg.maximumAzimuthalGapDegrees > 300) throw new Error("La ventana de asociación debe estar entre 120 y 1500 s; revisa también los límites de calidad.");
   if (cfg.notificationMinMagnitude < 2 || cfg.notificationMinMagnitude > 9.5 || cfg.magnitudeSwitchThreshold < 3.5 || cfg.magnitudeSwitchThreshold > 6.5) throw new Error("Los umbrales de detección y magnitud están fuera de rango.");
   return cfg;
@@ -1209,9 +1212,9 @@ function monitorWsUrl() {
 
 function validateStationThresholds() {
   const minEl = $("minStationDetections");
-  const minValue = Number(minEl?.value || 2);
-  if (!Number.isInteger(minValue) || minValue < 2 || minValue > 20) {
-    toast("El mínimo debe estar entre 2 y 20 estaciones.");
+  const minValue = Number(minEl?.value || 6);
+  if (!Number.isInteger(minValue) || minValue < 5 || minValue > 20) {
+    toast("El mínimo debe estar entre 5 y 20 estaciones.");
     return false;
   }
   state.monitor.minStations = minValue;
@@ -1226,7 +1229,7 @@ function validateStationThresholds() {
 
 function updateAssociationOverlay() {
   const association = state.monitor.association || {};
-  const minimum = Number(association.minimum || state.monitor.minStations || 2);
+  const minimum = Number(association.minimum || state.monitor.minStations || 6);
   const maximum = Number(association.maximum || state.monitor.stations.length || state.monitor.maxStations || 64);
   const count = Math.min(Number(association.stations || 0), maximum);
   const percent = Math.max(0, Math.min(100, (count / Math.max(1, minimum)) * 100));
@@ -1235,10 +1238,13 @@ function updateAssociationOverlay() {
   const hintEl = $("mapAssociationHint");
   const bar = $("mapAssociationProgress");
   if (countEl) countEl.textContent = `${count} / ${minimum}`;
-  if (titleEl) titleEl.textContent = count >= minimum ? "Umbral de detección alcanzado" : "Asociación en curso";
+  const rawStations = Number(association.rawStations || 0);
+  if (titleEl) titleEl.textContent = count >= minimum ? "Coherencia de origen encontrada" : (rawStations > 0 ? "Validando tiempos de llegada" : "Esperando señales P");
   if (hintEl) hintEl.textContent = count >= minimum
-    ? `El motor incorporará hasta ${maximum} estaciones detectadas disponibles; la calidad geométrica también debe ser suficiente.`
-    : `Faltan ${Math.max(0, minimum - count)} estaciones con fase P para intentar localizar.`;
+    ? `Se encontró una hipótesis con ${count} estaciones. El motor está refinando el epicentro y verificando residuales.`
+    : rawStations > 0
+      ? `${rawStations} estaciones han generado candidatos P, pero todavía no forman una secuencia compatible con un mismo origen. No se declara un evento.`
+      : `Se necesitan al menos ${minimum} estaciones con tiempos de llegada coherentes, no solo activaciones STA/LTA.`;
   if (bar) bar.style.width = `${percent}%`;
   const overlay = $("mapAssociationOverlay");
   if (overlay) overlay.classList.toggle("ready", count >= minimum);
@@ -1260,7 +1266,7 @@ function startMonitor() {
   state.monitor.lastReceived = null;
   state.monitor.mapHasFit = false;
   state.monitor.focusStation = null;
-  state.monitor.association = { stations: 0, minimum: state.monitor.minStations, maximum: Math.max(2, state.monitor.stations.length || 64), picks: 0 };
+  state.monitor.association = { stations: 0, minimum: state.monitor.minStations, maximum: Math.max(5, state.monitor.stations.length || 64), picks: 0, rawStations: 0, message: "" };
   updateAssociationOverlay();
   centerChile();
   renderMap();
@@ -1519,6 +1525,9 @@ function handleMonitorMessage(message) {
       minimum: Number(message.minimum || state.monitor.minStations),
       maximum: Number(message.maximum || state.monitor.maxStations),
       picks: Number(message.picks || 0),
+      rawStations: Number(message.rawStations || 0),
+      candidateStations: Number(message.candidateStations || message.rawStations || 0),
+      message: String(message.message || ""),
     };
     updateAssociationOverlay();
     if (["localizando", "sin_solucion", "debil"].includes(message.status)) {
@@ -1727,9 +1736,9 @@ function renderActiveEventPanel() {
     if (diagnosticHost) diagnosticHost.innerHTML = (event.stationLocations || []).map(row =>
       `<div class="active-event-diagnostic-row"><strong>${escapeHtml(row.network)}.${escapeHtml(row.station)}</strong><span>Fases: ${escapeHtml((row.phases || []).join(" / "))}</span><small>${Number(row.latitude).toFixed(3)}°, ${Number(row.longitude).toFixed(3)}°</small></div>`
     ).join("") || "Esperando estaciones asociadas.";
-    const attempt = event.locationAttempt?.message || (Number(event.stationCount || 0) >= 3
-      ? "Hay suficientes estaciones P para intentar un epicentro preliminar con profundidad fijada a 10 km. Las fases S observadas son necesarias para estimar la profundidad real."
-      : "El sistema detectó coherencia temporal y espacial entre las llegadas P. Esperando más estaciones para intentar una solución horizontal.");
+    const attempt = event.locationAttempt?.message || (Number(event.stationCount || 0) >= 5
+      ? "La asociación de red está validada. Se está intentando una solución horizontal preliminar; la profundidad seguirá fijada a 10 km hasta disponer de fases S en tres estaciones independientes."
+      : "El sistema está validando la coherencia espacio-temporal de las llegadas P. Todavía no existe una solución sísmica.");
     $("activeEventMagState").textContent = `${attempt} Esta alerta indica actividad candidata, no un terremoto confirmado.`;
     $("activeEventCenter").disabled = false;
     $("activeEventCenter").onclick = () => focusMapOnEvent(event.id);
@@ -1895,9 +1904,9 @@ restoreMonitorHistory();
 applyTheme((() => { try { return localStorage.getItem(THEME_KEY) || "light"; } catch (_) { return "light"; } })(), false);
 applyDebugMode((() => { try { return localStorage.getItem(DEBUG_MODE_KEY) === "1"; } catch (_) { return false; } })(), false);
 applySettingsToForm();
-state.monitor.minStations = state.settings.minStations;
+state.monitor.minStations = Math.max(5, state.settings.minStations);
 state.monitor.maxStations = 64;
-state.monitor.association.minimum = state.settings.minStations;
+state.monitor.association.minimum = state.monitor.minStations;
 state.monitor.association.maximum = 64;
 state.monitor.excludedStations = new Set(state.settings.excludedStations || []);
 setDefaultTimes();
