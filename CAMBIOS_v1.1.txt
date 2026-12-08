@@ -1,0 +1,47 @@
+SismoAnálisis Chile — v1.1
+Corrección del respaldo de adquisición FDSN
+
+CAMBIOS
+
+1. Retardo de archivo adaptativo
+   - El respaldo FDSN comienza con 60 segundos de retardo.
+   - Si DataSelect devuelve ventanas vacías, el retardo aumenta en pasos de 30 segundos,
+     hasta un máximo de 300 segundos.
+   - Después de cinco ciclos consecutivos con datos, el retardo se reduce gradualmente
+     hacia el mínimo configurado.
+   - La longitud de ventana y el retardo ahora son independientes: el archivo puede
+     llevar más demora que la duración de la ventana solicitada.
+
+2. Selección de estaciones
+   - El respaldo prioriza estaciones con actividad reciente en el monitor público
+     SeedLink del CSN. Si no hay al menos dos, vuelve al inventario completo.
+
+3. Diagnóstico
+   - Se registra el estado HTTP de lotes vacíos (incluido HTTP 204), además de los
+     identificadores de estaciones, ventana UTC, retardo aplicado y retardo siguiente.
+   - Se distingue explícitamente la falta de datos en el archivo de la ausencia de
+     actividad sísmica.
+   - La marca de última consulta se actualiza también cuando un ciclo no tiene datos.
+
+4. Configuración y migración
+   - Ventana FDSN predeterminada: 180 s.
+   - Retardo inicial predeterminado: 60 s.
+   - Retardo adaptativo máximo: 300 s.
+   - Las preferencias antiguas del navegador que usaban la combinación predeterminada
+     de ventana 90 s / retardo 18 s se migran automáticamente.
+
+VALIDACIÓN REALIZADA
+
+- 53 pruebas automatizadas pasan.
+- app.py, magnitude.py y csn_wphase.py compilan correctamente.
+- static/app.js supera la comprobación sintáctica de Node.js.
+- No fue posible ejecutar una descarga MiniSEED real desde este entorno porque no tiene
+  conectividad DNS externa. La recepción real debe confirmarse tras desplegar en Render.
+
+LIMITACIÓN IMPORTANTE
+
+SeedLink continúa configurado con eew.csn.uchile.cl:18000 como endpoint candidato.
+El monitor web público del CSN demuestra actividad de estaciones, pero no publica por sí
+solo una confirmación de acceso externo al puerto SeedLink. La aplicación mantiene la
+verificación de recepción real y el respaldo FDSN; DataSelect por ventanas no es un flujo
+de alerta temprana ni sustituye una fuente oficial en tiempo real.

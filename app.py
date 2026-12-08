@@ -1249,8 +1249,10 @@ MAX_SEEDLINK_STATIONS = int(os.getenv("MAX_SEEDLINK_STATIONS", "64"))
 MAX_EVENT_STATIONS = int(os.getenv("MAX_EVENT_STATIONS", "64"))
 MAX_FDSN_FALLBACK_STATIONS = int(os.getenv("MAX_FDSN_FALLBACK_STATIONS", "48"))
 FDSN_POLL_INTERVAL = int(os.getenv("FDSN_POLL_INTERVAL", "60"))
-FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "90"))
-FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "18"))
+FDSN_WINDOW_SECONDS = int(os.getenv("FDSN_WINDOW_SECONDS", "180"))
+FDSN_DATA_DELAY_SECONDS = int(os.getenv("FDSN_DATA_DELAY_SECONDS", "60"))
+FDSN_MAX_ADAPTIVE_DELAY_SECONDS = max(60, int(os.getenv("FDSN_MAX_ADAPTIVE_DELAY_SECONDS", "300")))
+FDSN_ADAPTIVE_DELAY_STEP_SECONDS = max(15, int(os.getenv("FDSN_ADAPTIVE_DELAY_STEP_SECONDS", "30")))
 
 DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
     "region": {"minlatitude": -60.0, "maxlatitude": -15.0, "minlongitude": -115.0, "maxlongitude": -65.0},
@@ -1258,8 +1260,8 @@ DEFAULT_MONITOR_SETTINGS: dict[str, Any] = {
     "maxSeedLinkStations": min(MAX_SEEDLINK_STATIONS, 64),
     "maxFdsnStations": min(MAX_FDSN_FALLBACK_STATIONS, 48),
     "fdsnPollIntervalSeconds": FDSN_POLL_INTERVAL,
-    "fdsnWindowSeconds": max(90, FDSN_WINDOW_SECONDS),
-    "fdsnDelaySeconds": FDSN_DATA_DELAY_SECONDS,
+    "fdsnWindowSeconds": max(180, FDSN_WINDOW_SECONDS),
+    "fdsnDelaySeconds": max(60, FDSN_DATA_DELAY_SECONDS),
     "filterLowHz": 0.5,
     "filterHighHz": 10.0,
     "staSeconds": 0.5,
@@ -1292,8 +1294,8 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
 
     integer_ranges = {
         "maxSeedLinkStations": (2, 64), "maxFdsnStations": (2, 48),
-        "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 180),
-        "fdsnDelaySeconds": (5, 45), "associationWindowSeconds": (120, 1500),
+        "fdsnPollIntervalSeconds": (30, 180), "fdsnWindowSeconds": (30, 300),
+        "fdsnDelaySeconds": (5, 300), "associationWindowSeconds": (120, 1500),
     }
     float_ranges = {
         "filterLowHz": (0.05, 5.0), "filterHighHz": (1.0, 20.0),
@@ -1310,7 +1312,7 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
                 raise ValueError(f"El parámetro {key} debe ser entero.")
             if not low <= value <= high:
                 raise ValueError(f"{key} debe estar entre {low} y {high}.")
-            result[key] = value
+            result[key] = max(30, value) if key == "fdsnDelaySeconds" else value
     for key, (low, high) in float_ranges.items():
         if key in raw:
             try:
@@ -1326,8 +1328,6 @@ def normalize_monitor_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise ValueError("La ventana LTA debe ser mayor que STA.")
     if result["triggerOff"] >= result["triggerOn"]:
         raise ValueError("El umbral de apagado debe ser menor que el umbral de disparo.")
-    if result["fdsnWindowSeconds"] <= result["fdsnDelaySeconds"]:
-        raise ValueError("La ventana FDSN debe ser mayor que el retardo de datos.")
     result["seedlinkEnabled"] = bool(raw.get("seedlinkEnabled", result["seedlinkEnabled"]))
     excluded = raw.get("excludedStations", result["excludedStations"])
     if not isinstance(excluded, list):
@@ -2256,6 +2256,25 @@ def _build_fdsn_bulk_batches(
         if lines:
             batches.append({"stationIds": ids, "lines": lines, "body": "\n".join(lines)})
     return batches
+
+
+def _next_fdsn_adaptive_delay(current_delay: int, configured_delay: int,
+                               has_data: bool, success_streak: int = 0) -> int:
+    """Adjust the archive lag when DataSelect has an independent storage delay.
+
+    The CSN SeedLink monitor reflects the live feed, whereas FDSN DataSelect
+    serves records from the waveform archive. Those paths can have different
+    latencies. Empty DataSelect windows therefore increase the lag gradually;
+    stable successful cycles cautiously move it back toward the configured floor.
+    """
+    floor = max(30, int(configured_delay))
+    current = max(floor, int(current_delay))
+    if not has_data:
+        return min(FDSN_MAX_ADAPTIVE_DELAY_SECONDS,
+                   current + FDSN_ADAPTIVE_DELAY_STEP_SECONDS)
+    if success_streak >= 5 and current > floor:
+        return max(floor, current - 15)
+    return current
 
 
 class _AutomaticMonitorWorker:
@@ -3378,20 +3397,33 @@ class _AutomaticMonitorWorker:
         self._emit_telemetry_if_due(packet_end)
 
     def _run_fdsn_fallback(self):
-        stations = _even_station_sample(self.stations, self.settings["maxFdsnStations"])
+        # Use stations whose SeedLink monitor shows recent feed activity first.
+        # The live monitor is not proof of FDSN archive availability, but it is a
+        # stronger starting point than polling silent inventory stations.
+        live_stations = [row for row in self.stations if row.get("status") == "activo"]
+        source_stations = live_stations if len(live_stations) >= 2 else self.stations
+        stations = _even_station_sample(source_stations, self.settings["maxFdsnStations"])
         if len(stations) < 2:
             self.emit({"type": "error", "message": "El respaldo FDSN necesita al menos dos estaciones con canales verticales y horizontales."})
             return
         self.mode = "fdsn_poll"
+        configured_delay = max(30, int(self.settings["fdsnDelaySeconds"]))
+        effective_delay = max(30, configured_delay)
+        success_streak = 0
         self.emit({"type": "status", "status": "streaming", "mode": "fdsn_poll",
                    "message": (f"Respaldo FDSN automático: {len(stations)} estaciones en lotes de 8, "
                                f"ventanas de {self.settings['fdsnWindowSeconds']} s cada "
-                               f"{self.settings['fdsnPollIntervalSeconds']} s. No es transmisión continua."),
+                               f"{self.settings['fdsnPollIntervalSeconds']} s. "
+                               f"Retardo inicial del archivo: {effective_delay} s; se ajustará si el archivo publica con demora. "
+                               "No es transmisión continua."),
                    "server": "CSN FDSN DataSelect"})
         from obspy import read, UTCDateTime
         while not self.stop_event.is_set():
             cycle_start = time.monotonic()
-            end_dt = datetime.now(timezone.utc).timestamp() - self.settings["fdsnDelaySeconds"]
+            # SeedLink and the public station monitor can be several seconds ahead
+            # of the FDSN waveform archive. Poll an older, overlapping archive
+            # window and adapt its lag when DataSelect reports HTTP 204/empty data.
+            end_dt = datetime.now(timezone.utc).timestamp() - effective_delay
             start_dt = end_dt - self.settings["fdsnWindowSeconds"]
             start_iso = datetime.fromtimestamp(start_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
             end_iso = datetime.fromtimestamp(end_dt, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -3400,6 +3432,7 @@ class _AutomaticMonitorWorker:
             station_data: set[str] = set()
             successful_batches = 0
             empty_batches = 0
+            empty_batch_details: list[dict[str, Any]] = []
             batch_errors: list[dict[str, Any]] = []
 
             def fetch_batch(batch: dict[str, Any]):
@@ -3412,10 +3445,10 @@ class _AutomaticMonitorWorker:
                     timeout=(5, 42),
                 )
                 if response.status_code == 204 or not response.content:
-                    return batch, b""
+                    return batch, b"", response.status_code
                 if response.status_code >= 400:
                     raise RuntimeError(f"FDSN HTTP {response.status_code}: {response.text[:160]}")
-                return batch, response.content
+                return batch, response.content, response.status_code
 
             if not batches:
                 self.emit({"type": "cycle", "status": "error", "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
@@ -3428,18 +3461,32 @@ class _AutomaticMonitorWorker:
                             break
                         batch = futures[future]
                         try:
-                            _, raw = future.result()
+                            _, raw, http_status = future.result()
                             if not raw:
                                 empty_batches += 1
+                                if len(empty_batch_details) < 8:
+                                    empty_batch_details.append({
+                                        "stations": batch.get("stationIds", [])[:8],
+                                        "httpStatus": http_status,
+                                    })
                                 continue
                             stream = read(io.BytesIO(raw), format="MSEED")
                             stream.trim(starttime=UTCDateTime(start_iso), endtime=UTCDateTime(end_iso),
                                         pad=False, nearest_sample=False)
-                            if not len(stream):
+                            valid_traces = [trace for trace in stream
+                                            if getattr(trace.stats, "npts", len(getattr(trace, "data", []))) > 0
+                                            and np.asarray(getattr(trace, "data", [])).size > 0]
+                            if not valid_traces:
                                 empty_batches += 1
+                                if len(empty_batch_details) < 8:
+                                    empty_batch_details.append({
+                                        "stations": batch.get("stationIds", [])[:8],
+                                        "httpStatus": http_status,
+                                        "reason": "MiniSEED sin muestras dentro de la ventana solicitada",
+                                    })
                                 continue
                             successful_batches += 1
-                            for trace in stream:
+                            for trace in valid_traces:
                                 if self.stop_event.is_set():
                                     break
                                 self._process_trace(trace)
@@ -3453,27 +3500,53 @@ class _AutomaticMonitorWorker:
 
                 if self.stop_event.is_set():
                     break
+                next_delay = effective_delay
                 if trace_count:
                     status = "partial" if batch_errors else "ok"
                     message = (f"{trace_count} trazas recibidas desde {len(station_data)} estaciones "
-                               f"({successful_batches}/{len(batches)} lotes correctos).")
+                               f"({successful_batches}/{len(batches)} lotes con muestras; retardo de archivo {effective_delay} s).")
                     if batch_errors:
                         message += f" {len(batch_errors)} lotes fallaron; los lotes restantes se conservaron."
+                    success_streak += 1
+                    next_delay = _next_fdsn_adaptive_delay(
+                        effective_delay, configured_delay, has_data=True, success_streak=success_streak
+                    )
+                    if next_delay < effective_delay:
+                        success_streak = 0
+                        message += f" Se reduce gradualmente el retardo de consulta a {next_delay} s."
                 elif batch_errors:
                     status = "error"
+                    success_streak = 0
                     message = f"Ningún lote entregó trazas; {len(batch_errors)} lotes devolvieron error."
                 else:
                     status = "sin_datos"
-                    message = "El CSN no devolvió muestras para las ventanas consultadas; se reintentará."
+                    success_streak = 0
+                    next_delay = _next_fdsn_adaptive_delay(
+                        effective_delay, configured_delay, has_data=False, success_streak=0
+                    )
+                    if next_delay > effective_delay:
+                        message = (f"DataSelect no entregó muestras para la ventana UTC consultada "
+                                   f"(retardo aplicado: {effective_delay} s; {empty_batches}/{len(batches)} lotes vacíos). "
+                                   f"Se amplía automáticamente el retardo del archivo a {next_delay} s y se reintentará; "
+                                   "esto no significa que no haya ocurrido un sismo.")
+                    else:
+                        message = (f"DataSelect no entregó muestras ni siquiera con un retardo de archivo de "
+                                   f"{effective_delay} s. Se mantiene la reconexión y se informa falta de datos del archivo; "
+                                   "no equivale a ausencia de actividad sísmica.")
                 self.emit({
                     "type": "cycle", "status": status,
                     "completedAtUTC": iso_utc(datetime.now(timezone.utc)),
                     "traceCount": trace_count, "stationCount": len(stations),
                     "stationsWithData": len(station_data),
                     "successfulBatches": successful_batches, "totalBatches": len(batches),
-                    "emptyBatches": empty_batches, "batchErrors": batch_errors[:8],
-                    "window": {"start": start_iso, "end": end_iso}, "message": message,
+                    "emptyBatches": empty_batches, "emptyBatchDetails": empty_batch_details,
+                    "batchErrors": batch_errors[:8],
+                    "window": {"start": start_iso, "end": end_iso},
+                    "archiveDelaySeconds": effective_delay,
+                    "nextArchiveDelaySeconds": next_delay,
+                    "message": message,
                 })
+                effective_delay = next_delay
             elapsed = time.monotonic() - cycle_start
             self.stop_event.wait(max(3.0, self.settings["fdsnPollIntervalSeconds"] - elapsed))
 

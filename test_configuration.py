@@ -16,6 +16,7 @@ from app import (
     _AutoNetworkAssociator,
     _AutomaticMonitorWorker,
     _seedlink_selectors,
+    _next_fdsn_adaptive_delay,
     _predict_s_arrival_epoch,
     detect_recent_candidate,
     merge_waveform_buffer,
@@ -48,8 +49,10 @@ class MonitorConfigurationTests(unittest.TestCase):
     def test_rejects_inconsistent_detection_and_fdsn_settings(self):
         with self.assertRaises(ValueError):
             normalize_monitor_settings({"triggerOn": 3.0, "triggerOff": 3.5})
-        with self.assertRaises(ValueError):
-            normalize_monitor_settings({"fdsnWindowSeconds": 30, "fdsnDelaySeconds": 35})
+        # Archive lag may legitimately exceed the length of the requested
+        # waveform window when the DataSelect archive trails SeedLink.
+        cfg = normalize_monitor_settings({"fdsnWindowSeconds": 30, "fdsnDelaySeconds": 35})
+        self.assertEqual(cfg["fdsnDelaySeconds"], 35)
         with self.assertRaises(ValueError):
             normalize_monitor_settings({"magnitudeSwitchThreshold": 7.0})
 
@@ -577,6 +580,29 @@ class TwoStationLocatorTests(unittest.TestCase):
         self.assertTrue(result["depthConstrained"])
         self.assertEqual(result["depthKm"], 10.0)
         self.assertTrue(result["automatic"])
+
+
+class FdsnAdaptiveArchiveDelayTests(unittest.TestCase):
+    def test_empty_archive_window_increases_lag_gradually(self):
+        self.assertEqual(_next_fdsn_adaptive_delay(60, 60, has_data=False), 90)
+        self.assertEqual(_next_fdsn_adaptive_delay(90, 60, has_data=False), 120)
+
+    def test_successful_cycles_gradually_return_to_configured_floor(self):
+        self.assertEqual(_next_fdsn_adaptive_delay(120, 60, has_data=True, success_streak=4), 120)
+        self.assertEqual(_next_fdsn_adaptive_delay(120, 60, has_data=True, success_streak=5), 105)
+        self.assertEqual(_next_fdsn_adaptive_delay(75, 60, has_data=True, success_streak=5), 60)
+
+    def test_adaptive_lag_is_capped(self):
+        self.assertEqual(_next_fdsn_adaptive_delay(300, 60, has_data=False), 300)
+
+    def test_archive_delay_can_exceed_request_window(self):
+        settings = normalize_monitor_settings({"fdsnWindowSeconds": 90, "fdsnDelaySeconds": 180})
+        self.assertEqual(settings["fdsnWindowSeconds"], 90)
+        self.assertEqual(settings["fdsnDelaySeconds"], 180)
+
+    def test_legacy_short_archive_lag_is_clamped_to_supported_floor(self):
+        settings = normalize_monitor_settings({"fdsnDelaySeconds": 18})
+        self.assertEqual(settings["fdsnDelaySeconds"], 30)
 
 
 if __name__ == "__main__":

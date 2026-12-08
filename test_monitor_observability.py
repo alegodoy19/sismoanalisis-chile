@@ -1,5 +1,6 @@
 import queue
 import unittest
+import types
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,6 +67,50 @@ class MonitorObservabilityTests(unittest.TestCase):
         self.assertIn('body.debug-mode .network-rail-panel', css)
         self.assertIn('document.body.classList.toggle("debug-mode", state.debugMode)', js)
         self.assertIn('(state.debugMode ? (state.monitor.picks || []) : [])', js)
+
+
+    def test_empty_fdsn_cycle_increases_archive_lag_and_explains_why(self):
+        class StopAfterOneCycle:
+            def __init__(self):
+                self.stopped = False
+            def is_set(self):
+                return self.stopped
+            def wait(self, _seconds):
+                self.stopped = True
+                return True
+
+        output = queue.Queue()
+        worker = _AutomaticMonitorWorker(output, settings={
+            "seedlinkEnabled": False,
+            "fdsnPollIntervalSeconds": 60,
+            "fdsnWindowSeconds": 180,
+            "fdsnDelaySeconds": 60,
+        })
+        worker.stations = [self._station("AAA"), self._station("BBB")]
+        worker.stop_event = StopAfterOneCycle()
+
+        class EmptyResponse:
+            status_code = 204
+            content = b""
+            text = ""
+
+        fake_obspy = types.ModuleType("obspy")
+        fake_obspy.read = lambda *args, **kwargs: None
+        fake_obspy.UTCDateTime = lambda value: value
+        with patch.dict("sys.modules", {"obspy": fake_obspy}):
+            with patch("app.requests.post", return_value=EmptyResponse()):
+                worker._run_fdsn_fallback()
+
+        messages = []
+        while not output.empty():
+            messages.append(output.get_nowait())
+        cycles = [row for row in messages if row.get("type") == "cycle"]
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(cycles[0]["status"], "sin_datos")
+        self.assertEqual(cycles[0]["archiveDelaySeconds"], 60)
+        self.assertEqual(cycles[0]["nextArchiveDelaySeconds"], 90)
+        self.assertIn("no significa que no haya ocurrido un sismo", cycles[0]["message"])
+        self.assertGreater(cycles[0]["emptyBatches"], 0)
 
 
 if __name__ == "__main__":

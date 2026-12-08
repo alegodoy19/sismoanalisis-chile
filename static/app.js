@@ -9,8 +9,8 @@ const DEFAULT_SETTINGS = {
   maxSeedLinkStations: 64,
   maxFdsnStations: 48,
   fdsnPollIntervalSeconds: 60,
-  fdsnWindowSeconds: 90,
-  fdsnDelaySeconds: 18,
+  fdsnWindowSeconds: 180,
+  fdsnDelaySeconds: 60,
   filterLowHz: 0.5,
   filterHighHz: 10,
   staSeconds: 0.5,
@@ -37,6 +37,22 @@ function loadSettings() {
     // Acquisition ceilings are platform-controlled; the app samples all available stations up to these limits.
     merged.maxSeedLinkStations = 64;
     merged.maxFdsnStations = 48;
+    // The former default (90 s window / 18 s archive lag) queried too close to
+    // the live edge. FDSN DataSelect serves archived MiniSEED, which may lag the
+    // public SeedLink feed. Migrate only the untouched former defaults.
+    if (raw.fdsnArchiveLagMigrated !== true) {
+      if (Number(raw.fdsnWindowSeconds) === 90 && Number(raw.fdsnDelaySeconds) === 18) {
+        merged.fdsnWindowSeconds = DEFAULT_SETTINGS.fdsnWindowSeconds;
+        merged.fdsnDelaySeconds = DEFAULT_SETTINGS.fdsnDelaySeconds;
+      } else if (Number(raw.fdsnDelaySeconds) === 18) {
+        merged.fdsnDelaySeconds = DEFAULT_SETTINGS.fdsnDelaySeconds;
+      }
+    }
+    merged.fdsnDelaySeconds = Number(merged.fdsnDelaySeconds);
+    if (!Number.isInteger(merged.fdsnDelaySeconds) || merged.fdsnDelaySeconds < 30 || merged.fdsnDelaySeconds > 300) {
+      merged.fdsnDelaySeconds = DEFAULT_SETTINGS.fdsnDelaySeconds;
+    }
+    merged.fdsnArchiveLagMigrated = true;
     merged.minStations = Number(merged.minStations);
     if (!Number.isInteger(merged.minStations) || merged.minStations < 2 || merged.minStations > 20) merged.minStations = DEFAULT_SETTINGS.minStations;
     // Migrate untouched legacy detector defaults to the more responsive, network-screened settings.
@@ -1026,7 +1042,7 @@ function validateClientSettings(cfg) {
   const integerSettings = [cfg.fdsnPollIntervalSeconds,cfg.fdsnWindowSeconds,cfg.fdsnDelaySeconds,cfg.associationWindowSeconds,cfg.minStations];
   if (integerSettings.some(value => !Number.isInteger(Number(value)))) throw new Error("Los límites de estaciones y tiempos deben ser números enteros.");
 
-  if (cfg.fdsnPollIntervalSeconds < 30 || cfg.fdsnPollIntervalSeconds > 180 || cfg.fdsnWindowSeconds < 30 || cfg.fdsnWindowSeconds > 180 || cfg.fdsnDelaySeconds < 5 || cfg.fdsnDelaySeconds > 45 || cfg.fdsnWindowSeconds <= cfg.fdsnDelaySeconds) throw new Error("Revisa los intervalos y el retardo FDSN.");
+  if (cfg.fdsnPollIntervalSeconds < 30 || cfg.fdsnPollIntervalSeconds > 180 || cfg.fdsnWindowSeconds < 30 || cfg.fdsnWindowSeconds > 300 || cfg.fdsnDelaySeconds < 30 || cfg.fdsnDelaySeconds > 300) throw new Error("Revisa los intervalos FDSN; el retardo admite entre 30 y 300 segundos.");
   if (cfg.filterLowHz < 0.05 || cfg.filterLowHz > 5 || cfg.filterHighHz < 1 || cfg.filterHighHz > 20 || cfg.filterLowHz >= cfg.filterHighHz) throw new Error("El filtro debe tener frecuencias válidas y la superior mayor que la inferior.");
   if (cfg.staSeconds < 0.2 || cfg.staSeconds > 2 || cfg.ltaSeconds < 4 || cfg.ltaSeconds > 30 || cfg.ltaSeconds <= cfg.staSeconds) throw new Error("Las ventanas LTA y STA no son válidas.");
   if (cfg.triggerOn < 1.8 || cfg.triggerOn > 10 || cfg.triggerOff < 1 || cfg.triggerOff > 4 || cfg.triggerOff >= cfg.triggerOn) throw new Error("Los umbrales STA/LTA no son válidos.");
@@ -1440,9 +1456,7 @@ function handleMonitorMessage(message) {
   if (type === "cycle") {
     state.monitor.cycles++;
     updateMonitorMetrics();
-    if (message.status === "ok" || message.status === "partial") {
-      $("monitorLastRun").textContent = new Date().toISOString().slice(11,19);
-    }
+    $("monitorLastRun").textContent = new Date().toISOString().slice(11,19);
     if (message.status !== "ok" && message.message) {
       pushDebugMessage(message.status === "error" ? "error" : "warning", message.message);
       if (state.debugMode) setStatus("monitorStatus", message.message, message.status === "error" ? "error" : "");

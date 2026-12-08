@@ -19,6 +19,11 @@ obspy>=1.5.2,<1.6
 # - Si la conexion SeedLink no se establece, no entrega paquetes o queda silenciosa,
 #   el monitor pasa al respaldo FDSN DataSelect por ventanas; este respaldo es
 #   periodico y no equivale a una transmision continua.
+# - DataSelect consulta el archivo MiniSEED, que puede ir retrasado respecto del
+#   feed SeedLink. El respaldo comienza con 60 s de retardo y amplía el retardo
+#   automáticamente en pasos de 30 s (hasta 300 s) si recibe ventanas vacías.
+#   Tras ciclos estables con datos, reduce gradualmente el retardo hacia el mínimo
+#   configurado. Las ventanas se solapan para conservar muestras y continuidad.
 # - El selector SeedLink usa codigos de canal reales (HHZ, BHN, BHE, etc.); nunca
 #   envia etiquetas internas como MIX.
 # - El usuario debe mantener abierta la sesion web. Render Free puede suspenderse,
@@ -131,7 +136,8 @@ obspy>=1.5.2,<1.6
 #   VEL->Wood-Anderson para ML y DISP->Brune para Mw mediante dobles de ObsPy. No
 #   sustituyen una validacion con MiniSEED/StationXML reales. El acceso externo TCP
 #   SeedLink, la descarga FDSN y las magnitudes con registros reales deben verificarse
-#   desde Render.
+#   desde Render. El ajuste adaptativo del retardo mejora la tolerancia a demoras de
+#   archivo, pero no convierte DataSelect en una fuente de alerta en tiempo real.
 # - Si no hay trazas, revisar estado de adquisicion y errores de ciclo. Si hay trazas
 #   pero no picks, revisar canales, ruido, relacion STA/LTA y advertencias del detector.
 # - Si hay picks individuales pero no alerta, comprobar coherencia espacial/temporal,
